@@ -243,7 +243,12 @@ sub next_frame {
             $err = $!;
             last;
         }
-        last if $n == 0;
+        if ($n == 0) {
+            # EOF（正常終端）。done を立てないと _send_frames が終端を
+            # 検知できず、キューが止まったまま select を回し続ける
+            $self->{done} = 1;
+            last;
+        }
         $read_bytes += $n;
         $self->_ingest($chunk);
         last if @{ $self->{frames} };

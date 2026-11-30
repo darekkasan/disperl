@@ -358,8 +358,16 @@ sub idle_timeout {
 
     my $t = $self->{next_heartbeat} - $now;
     if ($self->{state} eq 'ready') {
-        my $f = $self->{next_frame_at} - $now;
-        $t = $f if defined $f && $f < $t;
+        # 送る予定があるときだけフレーム締め切りを見る。送るものが無いのに
+        # next_frame_at（過去のまま）を使うと待ち時間 0 になり、select が
+        # 即座に戻って 100% CPU のスピンになる
+        my $busy = $self->{paused}
+            ? ($self->{silence_left} // 0) > 0
+            : ($self->{source} || ($self->{silence_left} // 0) > 0);
+        if ($busy) {
+            my $f = $self->{next_frame_at} - $now;
+            $t = $f if defined $f && $f < $t;
+        }
     }
     $t = 0 if $t < 0;
     $t = 0.05 if $t > 0.05;   # 受信漏れを避けるため上限は短めに
@@ -668,6 +676,8 @@ sub _send_frames {
                 }
             }
         } else {
+            # 送るものが無い：締め切りを過去のままにしない（idle_timeout のスピン防止）
+            $self->{next_frame_at} = $now + $FRAME_INTERVAL;
             last;    # 送るべきものが無い
         }
 
