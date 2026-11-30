@@ -8,6 +8,7 @@ use lib "$FindBin::Bin/../lib";
 use JSON::PP;
 use Disperl::Voice;
 use Disperl::Voice::Crypto qw(aead_xchacha20poly1305_ietf_decrypt);
+use Disperl::Voice::Dave::MLS qw(decode_key_package);
 use Disperl::Voice::Dave;
 
 my $JSON = JSON::PP->new->utf8(1);
@@ -269,18 +270,32 @@ subtest 'dave media wrapping' => sub {
     my ($identify) = $ws->find_sent(0);
     is $identify->{d}{max_dave_protocol_version}, 1, 'identify advertises DAVE 1';
 
-    my $src = FakeSource->new(map { ("\x5a" x 32) } 1 .. 2);
+    # transport の外殻を剥がして中のオプスフレームを取り出す
+    my $unwrap = sub {
+        my ($packet) = @_;
+        return aead_xchacha20poly1305_ietf_decrypt(
+            substr($packet, 12, length($packet) - 16),
+            substr($packet, 0, 12),
+            substr($packet, -4) . ("\x00" x 20),
+            $SECRET,
+        );
+    };
+
+    # 遷移前は平文（仕様: transition_id 0 の完了までは DAVE で包まない）
+    my $src = FakeSource->new(map { ("\x5a" x 32) } 1 .. 4);
     $v->play($src);
     my $t = $v->{next_frame_at};
-    $v->pump($t + 0.02 * $_) for 0 .. 1;
+    $v->pump($t + 0.02 * $_) for 0 .. 0;
+    is $v->{dave_send_active}, 0, 'send gate is closed before the transition';
+    is $unwrap->($udp->{sent}[0]), "\x5a" x 32,
+        'payload stays plaintext until the transition completes';
 
-    my $packet = $udp->{sent}[0];
-    my $plain = aead_xchacha20poly1305_ietf_decrypt(
-        substr($packet, 12, length($packet) - 16),
-        substr($packet, 0, 12),
-        substr($packet, -4) . ("\x00" x 20),
-        $SECRET,
-    );
+    # 初期グループの遷移（op 21, transition_id 0）を完了させる
+    $v->_handle({ op => 21, d => { transition_id => 0, protocol_version => 1 } });
+    is $v->{dave_send_active}, 1, 'send gate opens after transition_id 0 completes';
+
+    $v->pump($t + 0.02 * $_) for 1 .. 1;
+    my $plain = $unwrap->($udp->{sent}[1]);
     isnt $plain, "\x5a" x 32, 'payload is DAVE encrypted inside transport';
     is substr($plain, -2), "\xfa\xfa", 'DAVE magic marker is present';
 
@@ -298,7 +313,12 @@ subtest 'dave json opcode' => sub {
 
     my @out = $dave->drain_outbound;
     is scalar(@out), 1, 'key package queued';
-    is ord(substr($out[0], 2, 1)), 26, 'opcode 26 (key_package)';
+    # 送信バイナリは uint8 opcode || payload（uint16 seq は受信側だけ）
+    is ord(substr($out[0], 0, 1)), 26, 'opcode 26 (key_package) at offset 0';
+    my $kp = eval { decode_key_package(substr($out[0], 1)) };
+    ok $kp, 'key package body decodes';
+    is $kp->{version}, 1, 'key package version 1';
+    is $kp->{cipher_suite}, 2, 'key package ciphersuite 2';
 };
 
 subtest 'heartbeat format' => sub {
@@ -306,7 +326,6 @@ subtest 'heartbeat format' => sub {
     ok $v->connect, 'connect';
 
     my $ws = $FakeWS::INSTANCES[-1];
-    my @sent_before = scalar $ws->find_sent(3);
 
     $v->{next_heartbeat} = 0;    # 強制的に heartbeat 時刻にする
     $v->pump;
@@ -314,7 +333,16 @@ subtest 'heartbeat format' => sub {
     my ($hb) = $ws->find_sent(3);
     ok $hb, 'heartbeat sent';
     ok $hb->{d}{t} > 0, 'heartbeat has t (ms)';
-    ok !defined($hb->{d}{seq_ack}), 'seq_ack starts as null';
+    # 仕様: バイナリ未受信のうちは seq_ack は -1（discord.py の初期値と同じ）
+    is $hb->{d}{seq_ack}, -1, 'seq_ack is -1 until a binary frame is received';
+
+    # バイナリ（seq=7, op=25）を 1 つ受けるとその seq を返す
+    $v->_handle_binary(pack('nC', 7, 25) . "\x00");
+    $v->{next_heartbeat} = 0;
+    $v->pump;
+
+    my @hbs = $ws->find_sent(3);
+    is $hbs[-1]{d}{seq_ack}, 7, 'seq_ack echoes the last received binary seq';
 };
 
 # ---- テスト用音源 ----

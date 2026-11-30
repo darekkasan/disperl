@@ -41,6 +41,12 @@ my $SILENCE_FRAME  = "\xf8\xff\xfe";     # opus の無音フレーム
 my $REQUIRED_MODE  = 'aead_xchacha20_poly1305_rtpsize';
 my $PAYLOAD_TYPE   = 0x78;               # RTP payload type（opus）
 my $TIMESTAMP_INC  = 960;                # 48kHz / 20ms
+# 1 メッセージ読み切るための待ち。recv_frame(timeout => 0) は必ず timeout するので
+# 正の値を与える（読む見込みがあるときだけ呼ぶ）。
+my $WS_READ_TIMEOUT = 0.05;
+my $MAX_RECV_PER_PUMP = 20;
+# 送信がこれ以上遅れたら追い上げずに現在時刻へ合わせる（音声の早送り防止）
+my $MAX_SEND_LAG = 0.5;
 
 sub new {
     my ($class, %args) = @_;
@@ -54,6 +60,8 @@ sub new {
         ws_class  => $args{ws_class} // 'Disperl::WebSocket',
         udp_factory => $args{udp_factory},
         timeout   => $args{timeout} // 10,
+        # VOICE_SERVER_UPDATE から identify までの待ち（秒）
+        settle_time => $args{settle_time},
 
         state            => 'idle',
         ws               => undef,
@@ -80,8 +88,12 @@ sub new {
         played_frames    => 0,
 
         dave             => $args{dave},      # Disperl::Voice::Dave（省略時は無効）
+        on_dave          => $args{on_dave},   # DAVE メッセージのログ用フック
+        on_op            => $args{on_op},     # 受信 op のログ用フック
         dave_version     => 0,
-        dave_enabled     => 0,
+        dave_enabled     => 0,                # DAVE 交渉済み（op 4 が version > 0）
+        dave_send_active => 0,                # 送信を DAVE で包む（can_encrypt で更新）
+        dave_transitions => {},               # transition_id => protocol_version
     }, $class;
 }
 
@@ -109,6 +121,18 @@ sub udp_fh {
 
 # 音声 WS + UDP の handshake を済ませる（ブロッキング）。Session Description で完了。
 sub connect {
+    my ($self) = @_;
+
+    # 任意の待ち（通常は 0）。4006 は「そのセッションが既に使われている/無効」
+    # を意味するので、呼び出し側が新しい session_id を取り直す必要がある。
+    my $settle = $self->{settle_time} // 0;
+    select(undef, undef, undef, $settle) if $settle > 0;
+
+    return $self->_connect_once;
+}
+
+# 1 回分の音声 WS ハンドシェイク。
+sub _connect_once {
     my ($self) = @_;
 
     my $endpoint = $self->{endpoint};
@@ -162,6 +186,9 @@ sub connect {
         if ($self->{dave_version} > 0) {
             $dave->{protocol_version} = $self->{dave_version};
             $self->{dave_enabled} = 1;
+            # 仕様: select_protocol_ack (op 4) が 0 以外の protocol version を
+            # 含むときは、クライアントは key package (op 26) を送る
+            # key package は op 5 (Speaking) の後に送る（libdave/davey と同じ順序）
         }
     }
 
@@ -177,6 +204,9 @@ sub connect {
     $self->{next_frame_at} = 0;
     $self->{awaiting_ack}  = 0;
     $self->{last_seq_ack}  = -1;
+    # 新しいセッションなので、op 22 (execute_transition) が来るまでは平文で送る
+    $self->{dave_send_active} = 0;
+    $self->{dave_transitions} = {};
 
     # audio を送る前に最低 1 回 Speaking を送る（初期値は無音）
     $self->_send({ op => 5, d => { speaking => 0, delay => 0, ssrc => $self->{ssrc} } });
@@ -194,6 +224,19 @@ sub connect {
     $self->{awaiting_ack}    = 1;
     $self->{last_heartbeat_at} = $now;
     $self->{next_heartbeat}  = $now + $self->{heartbeat_interval};
+
+    # 初回の key package（仕様: op 4 が 0 以外の protocol version を返したら送る）
+    # DAVE の準備失敗で接続自体を落とさない（音声は transport だけでも通る）
+    if (my $dave = $self->{dave}) {
+        if (($self->{dave_version} // 0) > 0 && !$ENV{DISPERL_NO_KP}) {
+            my $ok = eval { $dave->send_key_package; $self->_flush_dave; 1 };
+            unless ($ok) {
+                my $err = $@ || 'key package failed';
+                $err =~ s/\s+\z//;
+                $self->_report("DAVE: $err");
+            }
+        }
+    }
 
     $self->{state} = 'ready';
     my $cb = $self->{on_state};
@@ -282,6 +325,9 @@ sub idle_timeout {
     return $t;
 }
 
+# idle_timeout の別名
+sub next_wakeup { $_[0]->idle_timeout($_[1]) }
+
 # 1 ステップ進める。受信（ノンブロッキング）/ heartbeat / フレーム送信。
 sub pump {
     my ($self, $now) = @_;
@@ -289,10 +335,12 @@ sub pump {
 
     return unless $self->{ws} && !$self->{ws}->closed;
 
-    # 受信（1 回の pump で最大 20 メッセージ）
+    # 受信（1 回の pump で最大 $MAX_RECV_PER_PUMP メッセージ）
     my $count = 0;
-    while ($count++ < 20) {
-        my $frame = eval { $self->{ws}->recv_frame(timeout => 0) };
+    while ($count++ < $MAX_RECV_PER_PUMP) {
+        # 読むデータが無いときに recv_frame を呼ぶと timeout で戻るだけなので避ける
+        last unless $self->_ws_pending;
+        my $frame = eval { $self->{ws}->recv_frame(timeout => $WS_READ_TIMEOUT) };
         if (my $err = $@) {
             # timeout 以外のエラーは切れた扱いにする
             $self->_reconnect("voice ws error: $err");
@@ -314,7 +362,8 @@ sub pump {
             next;
         }
         my $msg = eval { $JSON->decode($frame->{payload}) };
-        warn "[voice] WS recv: op=" . ($msg->{op}//'?') . " seq=" . ($msg->{seq}//'-') . "\n" if ref $msg eq 'HASH';
+        warn "[voice] WS recv: op=" . ($msg->{op}//'?') . " seq=" . ($msg->{seq}//'-') . "\n"
+            if ref $msg eq 'HASH' && $ENV{DISPERL_VOICE_DEBUG};
         $self->_handle($msg) if ref $msg eq 'HASH';
     }
 
@@ -357,11 +406,15 @@ sub _handle {
     my ($self, $msg) = @_;
 
     my $op = $msg->{op} // -1;
+    $self->{on_op}->($op, $msg->{d}) if $self->{on_op} && $op != 6 && $op != 11 && $op != 5;
     $self->{seq_seen} = $msg->{seq} if defined $msg->{seq};
     $self->{last_seq_ack} = $msg->{seq} if defined $msg->{seq};
 
     if ($op >= 21 && $op <= 24) {   # DAVE の JSON メッセージ
+        $self->{on_dave}->($msg) if $self->{on_dave};
+        $self->_track_transition_json($msg);
         $self->{dave}->handle_json($msg) if $self->{dave};
+        $self->_refresh_dave_send;
         $self->_flush_dave;
         return 1;
     }
@@ -384,15 +437,90 @@ sub _handle {
 sub _handle_binary {
     my ($self, $payload) = @_;
 
+    # 受信バイナリは uint16 seq || uint8 opcode || payload（Resume の seq_ack に使う）
+    if (length($payload) >= 3) {
+        my $seq = unpack('n', $payload);
+        $self->{seq_seen}     = $seq;
+        $self->{last_seq_ack} = $seq;
+        my $op = unpack('x2 C', $payload);
+        # op 29/30 は uint16 transition_id を持つ。op 22 が来るまで送信は切り替えない
+        if (($op == 29 || $op == 30) && length($payload) >= 5) {
+            my $tid = unpack('x3 n', $payload);
+            $self->{dave_transitions}{$tid} = $self->{dave_version} // 0 if $tid != 0;
+        }
+    }
+
     my $dave = $self->{dave} or return 1;
+
     my $ok = eval { $dave->handle_binary($payload); 1 };
     unless ($ok) {
         my $err = $@ || 'dave binary failed';
         $err =~ s/\s+\z//;
         $self->_report("DAVE: $err");
     }
+    $self->_refresh_dave_send;
     $self->_flush_dave;
     return 1;
+}
+
+# 送信を DAVE で包んでよいか。Dave.pm に現在 epoch の送信鍵があるかで決める。
+# op 22 待ちの間は send_exporter が旧 epoch のままなので切り替わらない。
+# 初期グループ (transition_id 0) は Dave.pm が op 29/30 の時点で鍵を入れる。
+sub _refresh_dave_send {
+    my ($self) = @_;
+    my $dave = $self->{dave} or return 0;
+    my $can  = eval { $dave->can_encrypt } ? 1 : 0;
+    $self->{dave_send_active} = $can;
+    return $can;
+}
+
+# DAVE の JSON 遷移（op 21 prepare / op 22 execute）を Voice 側でも追跡する。
+# 仕様: 送信側が新しい epoch の鍵ラチェットを使うのは op 22 を受けてから。
+# それまでは前の epoch（初期化前なら transport-only）でメディアを送り続ける。
+sub _track_transition_json {
+    my ($self, $msg) = @_;
+
+    my $op  = $msg->{op} // -1;
+    my $tid = $msg->{d}{transition_id} // 0;
+
+    if ($op == 21) {                      # prepare_transition
+        my $ver = $msg->{d}{protocol_version} // $self->{dave_version} // 0;
+        if ($tid == 0) {
+            # 初期化遷移は即実行してよい（仕様: transition_id 0）
+            $self->{dave_send_active} = $ver > 0 ? 1 : 0;
+            $self->{dave_version}     = $ver if $ver > 0;
+        } else {
+            $self->{dave_transitions}{$tid} = $ver;
+        }
+    } elsif ($op == 22) {                 # execute_transition
+        my $ver;
+        if ($tid == 0) {
+            $ver = $self->{dave_version} // 0;
+        } else {
+            $ver = delete $self->{dave_transitions}{$tid};
+            unless (defined $ver) {
+                # discord.py / libdave と同じく、未知の transition_id は実行しない
+                $self->_report("DAVE: execute_transition for unknown id $tid");
+                return 0;
+            }
+        }
+        $self->{dave_send_active} = $ver > 0 ? 1 : 0;
+        $self->{dave_version}     = $ver if $ver > 0;
+    }
+    return 1;
+}
+
+# WS に読むべきデータがあるか。recv_frame(timeout => 0) は read せずに timeout する
+# 実装（_read_more が remain <= 0 で die する）なので、事前に確認する。
+sub _ws_pending {
+    my ($self) = @_;
+
+    my $ws = $self->{ws} or return 0;
+    my $sock = eval { $ws->{sock} };
+    return 1 unless $sock;                         # sock が分からない実装（テスト用 fake）
+    return 1 if length(eval { $ws->{buf} } // ''); # 内部バッファに未処理フレームが残っている
+    return 1 if eval { $sock->pending };           # SSL の復号済みデータ
+    return IO::Select->new($sock)->can_read(0) ? 1 : 0;
 }
 
 # DAVE が送りたがっているメッセージを WS に流す
@@ -403,10 +531,20 @@ sub _flush_dave {
     return 1 if $ws->closed;
 
     for my $json ($dave->drain_outbound_json) {
-        eval { $ws->send_text($json) };
+        my $ok = eval { $ws->send_text($json); 1 };
+        next if $ok;
+        my $err = $@ || 'send failed';
+        $err =~ s/\s+\z//;
+        $self->_report("DAVE send error: $err");
     }
     for my $bin ($dave->drain_outbound) {
-        eval { $ws->send_frame(0x2, $bin) };
+        warn sprintf("[dave] send bin op=%d len=%d\n", unpack('C',$bin), length $bin)
+            if $ENV{DISPERL_DAVE_DEBUG};
+        my $ok = eval { $ws->send_frame(0x2, $bin); 1 };
+        next if $ok;
+        my $err = $@ || 'send failed';
+        $err =~ s/\s+\z//;
+        $self->_report("DAVE send error: $err");
     }
     return 1;
 }
@@ -430,6 +568,11 @@ sub _send_select_protocol {
 
 sub _send_frames {
     my ($self, $now) = @_;
+
+    # 大きく遅れた場合（yt-dlp 待ちなどでイベントループが止まった）は追い上げない
+    if ($now - $self->{next_frame_at} > $MAX_SEND_LAG) {
+        $self->{next_frame_at} = $now;
+    }
 
     my $budget = 10;    # 遅延からの追い上げ上限
     while ($now >= $self->{next_frame_at} && $budget-- > 0) {
@@ -504,16 +647,18 @@ sub _send_opus {
     my $nonce = "\x00" x 24;
     substr($nonce, 0, 4) = pack('N', $self->{nonce} & 0xffffffff);
 
-    # DAVE 有効時は E2EE で包んでから transport 暗号をかける
+    # DAVE 有効時は E2EE で包んでから transport 暗号をかける。
+    # 包めるかは Dave.pm の送信鍵の有無で決める（op 22 待ちは旧 epoch のまま）。
     my $payload = $opus;
-    if ($self->{dave_enabled} && $self->{dave}) {
+    if ($self->{dave} && $self->_refresh_dave_send) {
         $payload = $self->{dave}->encrypt_frame($opus);
     }
 
     my $encrypted = aead_xchacha20poly1305_ietf_encrypt(
         $payload, $header, $nonce, $self->{secret_key});
 
-    $self->{udp}->send($header . $encrypted . substr($nonce, 0, 4));
+    my $sent = $self->{udp}->send($header . $encrypted . substr($nonce, 0, 4));
+    $self->_report("voice: udp send failed: $!") unless defined $sent;
 
     $self->{seq}       = ($self->{seq} + 1) & 0xffff;
     $self->{timestamp} = ($self->{timestamp} + $TIMESTAMP_INC) & 0xffffffff;
@@ -572,7 +717,9 @@ sub _expect {
 
         # DAVE の JSON メッセージ（21/22/24）を処理
         if ($op >= 21 && $op <= 24 && $self->{dave}) {
+            $self->_track_transition_json($msg);
             $self->{dave}->handle_json($msg);
+            $self->_refresh_dave_send;
             $self->_flush_dave;
             next;
         }
@@ -761,12 +908,17 @@ disperl（Disperl::WebSocket を流用）に音声チャンネル対応を足す
 - UDP: IP Discovery、RTP パケット送信
 - 暗号化: C<aead_xchacha20_poly1305_rtpsize>（Disperl::Voice::Crypto、依存なし）
 - 音声: opus 20ms フレーム、無音フレーム補間、Speaking 更新
-- DAVE (E2EE) には未対応（max_dave_protocol_version 0 で参加）
+- DAVE (E2EE): C<dave> を渡すと identify で version 1 を提示し、op 21/22/23/24/29/30 を
+  追跡する。送信フレームを E2EE で包むのは op 22 (execute_transition) を受けてから
 
 =head1 NOTES
 
 - VC への参加 / 退出はメイン gateway の op 4（Voice State Update）で行う。
   REST の voice-states PATCH は stage チャンネル専用なので使えない。
-- Select Protocol はセッションにつき 1 回だけ送る。
+- Select Protocol はセッションにつき 1 回だけ送る（Resume 後も再送しない）。
+- op 22 が来るまで（E2EE の初期化が完了するまでは）transport 暗号だけの平文フレームを送る。
+  受信側は passthrough なので復号でき、op 22 以降は新しい epoch の鍵で包む。
+- C<Disperl::WebSocket::recv_frame(timeout =E<gt> 0)> は read せずに timeout するので、
+  C<pump> は IO::Select で可読を確かめてから読む。
 
 =cut

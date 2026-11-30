@@ -96,14 +96,12 @@ sub tree_root_hash {
     my $node_count = $args{node_count};
     my $resolver   = $args{resolver};
 
-    my $root = $node_count - 1;
-    # 根は node_count-1 ではない（右端のノードが根）
-    $root = _root_index($node_count);
+    my $root = _root_index($node_count);
     return _hash_node($root, $node_count, $resolver);
 }
 
-# 配列の末尾が根
-sub _root_index { return $_[0] - 1 }
+# 完全二分木の根は配列の中央 (node_count - 1) / 2
+sub _root_index { return int(($_[0] - 1) / 2) }
 
 sub _hash_node {
     my ($index, $node_count, $resolver) = @_;

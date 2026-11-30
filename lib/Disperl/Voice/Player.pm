@@ -135,7 +135,7 @@ sub start {
     }
 
     my $is_url = $self->{url} =~ m{^[a-z][a-z0-9+.-]*://};
-    warn "[player] ffmpeg path: [$self->{ffmpeg}]\n";
+    _debug("ffmpeg path: [$self->{ffmpeg}]");
     my @cmd = (
         $self->{ffmpeg},
         qw(-hide_banner -loglevel error -nostdin),
@@ -228,7 +228,7 @@ sub next_frame {
 
     if (@{ $self->{frames} }) {
         my $f = shift(@{ $self->{frames} });
-        warn "[player] next_frame: cached frame " . length($f) . " bytes\n";
+        _debug('next_frame: cached frame ' . length($f) . ' bytes');
         return $f;
     }
 
@@ -249,7 +249,8 @@ sub next_frame {
         last if @{ $self->{frames} };
         last if $self->{done};
     }
-    warn "[player] next_frame: read ${read_bytes} bytes, frames=" . scalar(@{ $self->{frames} }) . "\n" if $read_bytes > 0 || @{ $self->{frames} } > 0;
+    _debug("next_frame: read ${read_bytes} bytes, frames=" . scalar(@{ $self->{frames} }))
+        if $read_bytes > 0 || @{ $self->{frames} };
 
     if ($err) {
         $self->{done} = 1;
@@ -262,7 +263,7 @@ sub next_frame {
 sub _ingest {
     my ($self, $chunk) = @_;
 
-    warn "[player] _ingest: " . length($chunk) . " bytes from source\n";
+    _debug('_ingest: ' . length($chunk) . ' bytes from source');
 
     if ($self->{backend} eq 'passthrough') {
         $chunk = $self->_strip_http_header($chunk) if $self->{http} && !$self->{verified};
@@ -284,7 +285,14 @@ sub _ingest {
 
     # ffmpeg: ogg の demux だけ
     push @{ $self->{frames} }, $self->{ogg}->feed($chunk);
-    warn "[player] _ingest: frames=" . scalar(@{ $self->{frames} }) . " after demux\n";
+    _debug('_ingest: frames=' . scalar(@{ $self->{frames} }) . ' after demux');
+}
+
+# デバッグログ（DISPERL_PLAYER_DEBUG=1 のときだけ stderr へ）
+sub _debug {
+    return unless $ENV{DISPERL_PLAYER_DEBUG};
+    warn "[player] $_[0]\n";
+    return 1;
 }
 
 # passthrough の http 応答ヘッダを切り取る（ヘッダ内の \r\n\r\n まで）。

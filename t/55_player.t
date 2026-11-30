@@ -4,6 +4,8 @@ use Test::More;
 
 use FindBin;
 use lib "$FindBin::Bin/../lib";
+use Config;
+use File::Spec;
 
 use File::Temp qw(tempdir);
 use File::Copy qw(copy);
@@ -28,10 +30,24 @@ eval { Disperl::Voice::Player->new(url => 'https://example.com/missing', backend
 like($@, qr/unknown backend/, 'unknown backend rejected');
 
 # ---- Ogg: OpusHead / frame 長推定 + 再生（ffmpeg で音源を作る） ----
-my $ffmpeg = `command -v ffmpeg 2>/dev/null`;
-chomp $ffmpeg;
+# Portable lookup（Windows 対応: `command -v` は POSIX シェルの組み込みなので使わない）
+my $ffmpeg = _find_ffmpeg();
 if (!$ffmpeg) {
     done_testing();
+}
+
+sub _find_ffmpeg {
+    my $env = $ENV{FFMPEG_PATH};
+    return $env if defined $env && length $env && -x $env;
+
+    for my $dir (split /\Q$Config{path_sep}\E/, $ENV{PATH} // '') {
+        next unless length $dir;
+        for my $name ('ffmpeg', 'ffmpeg.exe') {
+            my $path = File::Spec->catfile($dir, $name);
+            return $path if -x $path;
+        }
+    }
+    return undef;
 }
 
 my $dir  = tempdir(CLEANUP => 1);

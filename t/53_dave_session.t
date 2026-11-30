@@ -42,6 +42,8 @@ use Disperl::Voice::Dave::Util qw(uleb128_encode uleb128_decode);
 {
     my $dave = Disperl::Voice::Dave->new(user_id => 42);
     $dave->{session} = FakeSession->new("\x11" x 32);
+    # 本番と同じく遷移完了時に送信ラチェットを有効化する（op 22 / tid 0 相当）
+    $dave->_activate_send_ratchet;
 
     my $opus = "\xaa" x 40;
     my $frame = $dave->encrypt_frame($opus);
@@ -67,6 +69,7 @@ use Disperl::Voice::Dave::Util qw(uleb128_encode uleb128_decode);
 {
     my $dave = Disperl::Voice::Dave->new(user_id => 7);
     $dave->{session} = FakeSession->new("\x22" x 32);
+    $dave->_activate_send_ratchet;
 
     my @frames = map { $dave->encrypt_frame("x" x 10) } 1 .. 3;
     my @nonces;

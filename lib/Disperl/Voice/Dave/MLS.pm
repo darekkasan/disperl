@@ -33,6 +33,8 @@ our @EXPORT_OK = qw(
     encode_welcome decode_welcome
     encode_group_info decode_group_info group_info_tbs
     encode_update_path decode_update_path
+    encode_update_path_node decode_update_path_node
+    encode_hpke_ciphertext decode_hpke_ciphertext
     encode_parent_node decode_parent_node
     encode_group_secrets decode_group_secrets
     encode_extension decode_extensions encode_extensions
@@ -253,7 +255,7 @@ sub _leaf_common {
 
     if ($source == LEAF_SOURCE_KEY_PACKAGE) {
         $out .= tls_u64($node->{lifetime}{not_before} // 0)
-              . tls_u64($node->{lifetime}{not_after}  // ((1 << 63) - 1));
+              . tls_u64($node->{lifetime}{not_after}  // 18446744073709551615);
     } elsif ($source == LEAF_SOURCE_COMMIT) {
         $out .= tls_opaqueV($node->{parent_hash} // '');
     }
@@ -272,15 +274,17 @@ sub leaf_node_tbs {
     return $out;
 }
 
+# RFC 9420 §7.2: wire 上の LeafNode に group_id / leaf_index は含めない（TBS のみ）
 sub encode_leaf_node {
     my ($node) = @_;
 
-    my $tbs = leaf_node_tbs($node);
     my $sig = $node->{signature};
-    $sig = sign_with_label($node->{signing_key}, 'LeafNodeTBS', $tbs)
-        unless defined $sig;
+    unless (defined $sig) {
+        my $tbs = leaf_node_tbs($node);
+        $sig = sign_with_label($node->{signing_key}, 'LeafNodeTBS', $tbs);
+    }
 
-    return $tbs . tls_opaqueV($sig);
+    return _leaf_common($node) . tls_opaqueV($sig);
 }
 
 sub decode_leaf_node {
@@ -308,11 +312,6 @@ sub decode_leaf_node {
     }
 
     $node{extensions} = decode_extensions($r->reader_opaqueV);
-
-    if ($source == LEAF_SOURCE_UPDATE || $source == LEAF_SOURCE_COMMIT) {
-        $node{group_id}   = $r->reader_opaqueV;
-        $node{leaf_index} = $r->reader_u32;
-    }
 
     $node{tbs} = substr($r->{data}, $start, $r->{pos} - $start);
     $node{signature} = $r->reader_opaqueV;
@@ -524,13 +523,22 @@ sub decode_commit {
     return { proposals => \@proposals, path => $path };
 }
 
-# ---------------------------------------------------------------- UpdatePath
+# ---------------------------------------------------------------- ParentNode / UpdatePath
 
+# unmerged_leaves は uint32 のベクタ（RFC 9420 §7.1）。
+sub _unmerged_bytes {
+    my ($un) = @_;
+    return '' unless defined $un;
+    return pack('N*', @$un) if ref $un eq 'ARRAY';
+    return $un;    # 既にシリアライズ済み
+}
+
+# ParentNode = enc_key<V> || parent_hash<V> || uint32 unmerged_leaves<V>
 sub encode_parent_node {
     my ($n) = @_;
     return tls_opaqueV($n->{encryption_key})
          . tls_opaqueV($n->{parent_hash} // '')
-         . tls_opaqueV($n->{unmerged_leaves} // '');
+         . tls_opaqueV(_unmerged_bytes($n->{unmerged_leaves}));
 }
 
 sub decode_parent_node {
@@ -538,15 +546,48 @@ sub decode_parent_node {
     return {
         encryption_key  => $r->reader_opaqueV,
         parent_hash     => $r->reader_opaqueV,
-        unmerged_leaves => $r->reader_opaqueV,
+        unmerged_leaves => [ unpack 'N*', $r->reader_opaqueV ],
     };
+}
+
+# HPKECiphertext = kem_output<V> || ciphertext<V>
+sub encode_hpke_ciphertext {
+    my ($c) = @_;
+    return tls_opaqueV($c->{kem_output}) . tls_opaqueV($c->{ciphertext});
+}
+
+sub decode_hpke_ciphertext {
+    my ($r) = @_;
+    return {
+        kem_output => $r->reader_opaqueV,
+        ciphertext => $r->reader_opaqueV,
+    };
+}
+
+# UpdatePathNode = encryption_key<V> || HPKECiphertext encrypted_path_secret<V>
+# （parent_hash / unmerged_leaves は無い。§7.6）
+sub encode_update_path_node {
+    my ($n) = @_;
+    my $cts = $n->{encrypted_path_secret} // [];
+    return tls_opaqueV($n->{encryption_key})
+         . tls_opaqueV(join '', map { encode_hpke_ciphertext($_) } @$cts);
+}
+
+sub decode_update_path_node {
+    my ($r) = @_;
+    my $enc  = $r->reader_opaqueV;
+    my $body = $r->reader_opaqueV;
+    my @cts;
+    my $cr = Reader->new($body);
+    push @cts, decode_hpke_ciphertext($cr) while $cr->reader_remaining > 0;
+    return { encryption_key => $enc, encrypted_path_secret => \@cts };
 }
 
 sub encode_update_path {
     my ($path) = @_;
 
     my $nodes = '';
-    $nodes .= encode_parent_node($_) for @{ $path->{nodes} // [] };
+    $nodes .= encode_update_path_node($_) for @{ $path->{nodes} // [] };
 
     return encode_leaf_node($path->{leaf_node}) . tls_opaqueV($nodes);
 }
@@ -560,17 +601,20 @@ sub decode_update_path {
     my @nodes;
     my $nr = Reader->new($bytes);
     while ($nr->reader_remaining > 0) {
-        push @nodes, decode_parent_node($nr);
+        push @nodes, decode_update_path_node($nr);
     }
     return { leaf_node => $leaf_node, nodes => \@nodes };
 }
 
 # ---------------------------------------------------------------- FramedContent
 
+# FramedContent = group_id<V> || epoch(u64) || Sender || adata<V> || ContentType || body
 sub encode_framed_content {
     my ($fc) = @_;
     my $ct = $fc->{content_type};
-    my $out = encode_sender($fc->{sender})
+    my $out = tls_opaqueV($fc->{group_id} // '')
+            . tls_u64($fc->{epoch} // 0)
+            . encode_sender($fc->{sender})
             . tls_opaqueV($fc->{authenticated_data} // '')
             . tls_u8($CONTENT_TYPE{$ct});
 
@@ -587,13 +631,16 @@ sub encode_framed_content {
 sub decode_framed_content {
     my ($r) = @_;
 
-    my $sender = decode_sender($r);
-    my $adata  = $r->reader_opaqueV;
-    my $code   = $r->reader_u8;
-    my $ctype  = $CONTENT_NAME{$code}
+    my $group_id = $r->reader_opaqueV;
+    my $epoch    = $r->reader_u64;
+    my $sender   = decode_sender($r);
+    my $adata    = $r->reader_opaqueV;
+    my $code     = $r->reader_u8;
+    my $ctype    = $CONTENT_NAME{$code}
         or die "invalid ContentType $code\n";
 
     my %fc = (
+        group_id => $group_id, epoch => $epoch,
         sender => $sender, authenticated_data => $adata,
         content_type => $ctype, code => $code,
     );
@@ -608,11 +655,11 @@ sub decode_framed_content {
     return \%fc;
 }
 
-# FramedContentTBS = version || wire_format || FramedContent || GroupContext?
+# FramedContentTBS = version(u16) || wire_format(u16) || FramedContent || GroupContext?
 sub framed_content_tbs {
     my ($fc, $context_bytes, $wire_format) = @_;
     my $out = tls_u16(MLS_VERSION)
-            . tls_u8($wire_format // $WIRE_FORMAT{public_message})
+            . tls_u16($wire_format // $WIRE_FORMAT{public_message})
             . encode_framed_content($fc);
 
     my $sender_type = $fc->{sender}{code} // $SENDER_TYPE{ $fc->{sender}{type} // 'member' };
