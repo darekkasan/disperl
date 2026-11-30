@@ -52,6 +52,7 @@ use constant OP_INVALID_COMMIT       => 31;
 use constant TAG_BYTES    => 8;        # 切り詰めた AES-GCM タグ
 use constant MARKER       => "\xfa\xfa";
 use constant MAX_PROTOCOL => 1;
+use constant NONCE_PREFIX => "\x00" x 8;    # full nonce = 0x00 x 8 || LE32
 
 # 無音フレームは平文のまま通過させる（libdave と同じ）
 our $OPUS_SILENCE = "\xf8\xff\xfe";
@@ -780,7 +781,7 @@ sub encrypt_frame {
     return $opus unless defined $key;
 
     # full nonce = 0x00 x 8 || LE32(truncated nonce)
-    my $full_nonce = ("\x00" x 8) . pack('V', $nonce);
+    my $full_nonce = NONCE_PREFIX . pack('V', $nonce);
     my ($ct, $tag) = aes128_gcm_encrypt_oneshot($key, $full_nonce, $opus, '', TAG_BYTES);
 
     my $uleb = uleb128_encode($nonce);
@@ -842,7 +843,7 @@ SECRET:
         for my $g ($generation, ($generation + 1) % 256, ($generation + 255) % 256) {
             my $key = $self->_ratchet_key($sender_user_id, $base, $g);
             next unless defined $key;
-            my $full_nonce = ("\x00" x 8) . pack('V', $nonce);
+            my $full_nonce = NONCE_PREFIX . pack('V', $nonce);
             $pt = eval { aes128_gcm_decrypt_oneshot($key, $full_nonce, $ct, $aad, $tag) };
             last SECRET if defined $pt;
         }
@@ -881,10 +882,18 @@ sub _base_secret_for {
 }
 
 # sender_base_secret = MLS-Exporter("Discord Secure Frames v0", LE64(uid), 16)
+# exporter ごとにキャッシュ（復号は現 epoch と直前 epoch の 2 つだけを見る）
 sub _base_secret_from {
     my ($self, $exporter, $user_id) = @_;
     return undef unless defined $exporter && length $exporter;
-    return media_key_base_secret($exporter, $user_id);
+
+    my $key   = "$user_id\0" . $exporter;
+    my $cache = $self->{base_secrets} ||= {};
+    return $cache->{$key} if exists $cache->{$key};
+
+    my $base = media_key_base_secret($exporter, $user_id);
+    %$cache = () if keys %$cache >= 8;    # 古い epoch が溜まったら捨てる
+    return $cache->{$key} = $base;
 }
 
 # 復号に使う exporter（現在の epoch + 直前 epoch）
@@ -905,14 +914,14 @@ sub _decrypt_secrets {
 sub _ratchet_key {
     my ($self, $user_id, $base, $generation) = @_;
 
-    my $id = "$user_id:" . unpack('H*', $base);
-    my $cache = $self->{ratchets}{$id} ||= { keys => {} };
-    return $cache->{keys}{$generation} if exists $cache->{keys}{$generation};
+    # 世代は 2^24 フレームごとにしか変わらないので、導出済みの鍵を使い回す
+    # （キーは base secret のバイト列そのもの。hex 化のコストを省く）
+    my $cache = $self->{ratchets}{$user_id}{$base} ||= {};
+    return $cache->{$generation} if exists $cache->{$generation};
 
     my $key = eval { sender_ratchet_key($base, $generation) };
     return undef unless defined $key;
-    $cache->{keys}{$generation} = $key;
-    return $key;
+    return $cache->{$generation} = $key;
 }
 
 1;

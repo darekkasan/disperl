@@ -15,156 +15,130 @@ our @EXPORT_OK = qw(
 # 依存モジュールなしの XChaCha20-Poly1305 実装。
 # Discord 音声（voice gateway v8 / aead_xchacha20_poly1305_rtpsize）用。
 #
-# - ChaCha20 / HChaCha20: RFC 8439 / draft-irtf-cfrg-xchacha
-# - Poly1305: RFC 8439。26bit リム x 5 本で 130bit 算術をやる
+# - ChaCha20 / HChaCha20: RFC 8439 / draft-irtf-cfrg-xchacha。20 ラウンドを展開した
+#   コードを起動時に 1 回だけ組み立てる（per-block の関数呼び出しと配列操作を無くす）
+# - Poly1305: RFC 8439。26bit リム x 5 本で 130bit 算術をやる。ブロック処理も展開済み
 # - すべて pure Perl。CPU はそこそこ使うが 20ms フレームなら十分間に合う
 
+# ---------------------------------------------------------------- ChaCha20 コア
+
+# 1 クォーターラウンド（4 ステップ = 加算 → XOR → 回転）。
+# 変数は $x0..$x15 に固定されているので、ループも配列も使わない。
+sub _qr_code {
+    my ($a, $b, $c, $d) = @_;
+    return
+        "\$x$a = (\$x$a + \$x$b) & 0xffffffff; \$t = \$x$d ^ \$x$a;"
+      . " \$x$d = ((\$t << 16) | (\$t >> 16)) & 0xffffffff;\n"
+      . "\$x$c = (\$x$c + \$x$d) & 0xffffffff; \$t = \$x$b ^ \$x$c;"
+      . " \$x$b = ((\$t << 12) | (\$t >> 20)) & 0xffffffff;\n"
+      . "\$x$a = (\$x$a + \$x$b) & 0xffffffff; \$t = \$x$d ^ \$x$a;"
+      . " \$x$d = ((\$t << 8) | (\$t >> 24)) & 0xffffffff;\n"
+      . "\$x$c = (\$x$c + \$x$d) & 0xffffffff; \$t = \$x$b ^ \$x$c;"
+      . " \$x$b = ((\$t << 7) | (\$t >> 25)) & 0xffffffff;\n";
+}
+
+# 列ラウンド 4 本 + 対角ラウンド 4 本
+my @QR = ([0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15],
+          [0, 5, 10, 15], [1, 6, 11, 12], [2, 7, 8, 13], [3, 4, 9, 14]);
+
+sub _rounds_code {
+    my $code = '';
+    $code .= _qr_code(@$_) for (@QR) x 10;    # 20 ラウンド
+    return $code;
+}
+
+# 初期 state（$x0..$x15 へのロード）。$cb はこのブロックのカウンタ。
 my @SIGMA = (0x61707865, 0x3320646e, 0x79622d32, 0x6b206574);    # "expand 32-byte k"
+my $INIT_STATE = join('', map { "\$x$_ = " . sprintf('0x%08x', $SIGMA[$_]) . ';' } 0 .. 3) . "\n"
+    . join('', map { "\$x$_ = \$k" . ($_ - 4) . ';' } 4 .. 11) . "\n"
+    . "\$x12 = \$cb; \$x13 = \$n0; \$x14 = \$n1; \$x15 = \$n2;\n";
 
-sub rotl32 {
-    my ($v, $n) = @_;
-    $v &= 0xffffffff;
-    return (($v << $n) | ($v >> (32 - $n))) & 0xffffffff;
-}
-
-sub _quarter_round {
-    my ($x, $a, $b, $c, $d) = @_;
-
-    $x->[$a] = ($x->[$a] + $x->[$b]) & 0xffffffff;
-    $x->[$d] = rotl32($x->[$d] ^ $x->[$a], 16);
-    $x->[$c] = ($x->[$c] + $x->[$d]) & 0xffffffff;
-    $x->[$b] = rotl32($x->[$b] ^ $x->[$c], 12);
-    $x->[$a] = ($x->[$a] + $x->[$b]) & 0xffffffff;
-    $x->[$d] = rotl32($x->[$d] ^ $x->[$a], 8);
-    $x->[$c] = ($x->[$c] + $x->[$d]) & 0xffffffff;
-    $x->[$b] = rotl32($x->[$b] ^ $x->[$c], 7);
-    return 1;
-}
-
-sub _rounds {
-    my ($x) = @_;
-    for (1 .. 10) {
-        _quarter_round($x, 0, 4,  8, 12);
-        _quarter_round($x, 1, 5,  9, 13);
-        _quarter_round($x, 2, 6, 10, 14);
-        _quarter_round($x, 3, 7, 11, 15);
-        _quarter_round($x, 0, 5, 10, 15);
-        _quarter_round($x, 1, 6, 11, 12);
-        _quarter_round($x, 2, 7,  8, 13);
-        _quarter_round($x, 3, 4,  9, 14);
-    }
-    return 1;
-}
-
-# 高速版: 変数直演算に展開した 20 ラウンド。chacha20_block / hchacha20 から使う。
-sub _rounds16 {
-    my ($x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7,
-        $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15) = @_;
-
-    for (1 .. 10) {
-        # 列ラウンド QR(0,4,8,12)
-        $x0 = ($x0 + $x4) & 0xffffffff; my $t = $x12 ^ $x0; $x12 = (($t << 16) | ($t >> 16)) & 0xffffffff;
-        $x8 = ($x8 + $x12) & 0xffffffff; $t = $x4 ^ $x8; $x4 = (($t << 12) | ($t >> 20)) & 0xffffffff;
-        $x0 = ($x0 + $x4) & 0xffffffff; $t = $x12 ^ $x0; $x12 = (($t << 8) | ($t >> 24)) & 0xffffffff;
-        $x8 = ($x8 + $x12) & 0xffffffff; $t = $x4 ^ $x8; $x4 = (($t << 7) | ($t >> 25)) & 0xffffffff;
-        # QR(1,5,9,13)
-        $x1 = ($x1 + $x5) & 0xffffffff; $t = $x13 ^ $x1; $x13 = (($t << 16) | ($t >> 16)) & 0xffffffff;
-        $x9 = ($x9 + $x13) & 0xffffffff; $t = $x5 ^ $x9; $x5 = (($t << 12) | ($t >> 20)) & 0xffffffff;
-        $x1 = ($x1 + $x5) & 0xffffffff; $t = $x13 ^ $x1; $x13 = (($t << 8) | ($t >> 24)) & 0xffffffff;
-        $x9 = ($x9 + $x13) & 0xffffffff; $t = $x5 ^ $x9; $x5 = (($t << 7) | ($t >> 25)) & 0xffffffff;
-        # QR(2,6,10,14)
-        $x2 = ($x2 + $x6) & 0xffffffff; $t = $x14 ^ $x2; $x14 = (($t << 16) | ($t >> 16)) & 0xffffffff;
-        $x10 = ($x10 + $x14) & 0xffffffff; $t = $x6 ^ $x10; $x6 = (($t << 12) | ($t >> 20)) & 0xffffffff;
-        $x2 = ($x2 + $x6) & 0xffffffff; $t = $x14 ^ $x2; $x14 = (($t << 8) | ($t >> 24)) & 0xffffffff;
-        $x10 = ($x10 + $x14) & 0xffffffff; $t = $x6 ^ $x10; $x6 = (($t << 7) | ($t >> 25)) & 0xffffffff;
-        # QR(3,7,11,15)
-        $x3 = ($x3 + $x7) & 0xffffffff; $t = $x15 ^ $x3; $x15 = (($t << 16) | ($t >> 16)) & 0xffffffff;
-        $x11 = ($x11 + $x15) & 0xffffffff; $t = $x7 ^ $x11; $x7 = (($t << 12) | ($t >> 20)) & 0xffffffff;
-        $x3 = ($x3 + $x7) & 0xffffffff; $t = $x15 ^ $x3; $x15 = (($t << 8) | ($t >> 24)) & 0xffffffff;
-        $x11 = ($x11 + $x15) & 0xffffffff; $t = $x7 ^ $x11; $x7 = (($t << 7) | ($t >> 25)) & 0xffffffff;
-        # 対角ラウンド QR(0,5,10,15)
-        $x0 = ($x0 + $x5) & 0xffffffff; $t = $x15 ^ $x0; $x15 = (($t << 16) | ($t >> 16)) & 0xffffffff;
-        $x10 = ($x10 + $x15) & 0xffffffff; $t = $x5 ^ $x10; $x5 = (($t << 12) | ($t >> 20)) & 0xffffffff;
-        $x0 = ($x0 + $x5) & 0xffffffff; $t = $x15 ^ $x0; $x15 = (($t << 8) | ($t >> 24)) & 0xffffffff;
-        $x10 = ($x10 + $x15) & 0xffffffff; $t = $x5 ^ $x10; $x5 = (($t << 7) | ($t >> 25)) & 0xffffffff;
-        # QR(1,6,11,12)
-        $x1 = ($x1 + $x6) & 0xffffffff; $t = $x12 ^ $x1; $x12 = (($t << 16) | ($t >> 16)) & 0xffffffff;
-        $x11 = ($x11 + $x12) & 0xffffffff; $t = $x6 ^ $x11; $x6 = (($t << 12) | ($t >> 20)) & 0xffffffff;
-        $x1 = ($x1 + $x6) & 0xffffffff; $t = $x12 ^ $x1; $x12 = (($t << 8) | ($t >> 24)) & 0xffffffff;
-        $x11 = ($x11 + $x12) & 0xffffffff; $t = $x6 ^ $x11; $x6 = (($t << 7) | ($t >> 25)) & 0xffffffff;
-        # QR(2,7,8,13)
-        $x2 = ($x2 + $x7) & 0xffffffff; $t = $x13 ^ $x2; $x13 = (($t << 16) | ($t >> 16)) & 0xffffffff;
-        $x8 = ($x8 + $x13) & 0xffffffff; $t = $x7 ^ $x8; $x7 = (($t << 12) | ($t >> 20)) & 0xffffffff;
-        $x2 = ($x2 + $x7) & 0xffffffff; $t = $x13 ^ $x2; $x13 = (($t << 8) | ($t >> 24)) & 0xffffffff;
-        $x8 = ($x8 + $x13) & 0xffffffff; $t = $x7 ^ $x8; $x7 = (($t << 7) | ($t >> 25)) & 0xffffffff;
-        # QR(3,4,9,14)
-        $x3 = ($x3 + $x4) & 0xffffffff; $t = $x14 ^ $x3; $x14 = (($t << 16) | ($t >> 16)) & 0xffffffff;
-        $x9 = ($x9 + $x14) & 0xffffffff; $t = $x4 ^ $x9; $x4 = (($t << 12) | ($t >> 20)) & 0xffffffff;
-        $x3 = ($x3 + $x4) & 0xffffffff; $t = $x14 ^ $x3; $x14 = (($t << 8) | ($t >> 24)) & 0xffffffff;
-        $x9 = ($x9 + $x14) & 0xffffffff; $t = $x4 ^ $x9; $x4 = (($t << 7) | ($t >> 25)) & 0xffffffff;
-    }
-
-    return ($x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7,
-            $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15);
-}
+# 出力（状態 + 初期値）。加算して 32bit に切り詰めてから LE 直列化する。
+my @ADDEND = ((map { sprintf('0x%08x', $_) } @SIGMA),
+              (map { "\$k" . ($_ - 4) } 4 .. 11),
+              '$cb', '$n0', '$n1', '$n2');
+my $FINAL_PACK = 'pack("V16", '
+    . join(', ', map { "(\$x$_ + $ADDEND[$_]) & 0xffffffff" } 0 .. 15) . ')';
 
 # ChaCha20 ブロック関数（RFC 8439 §2.3）。64 バイトを返す。
-sub chacha20_block {
+eval 'sub chacha20_block {
+    # 32bit 語の加算・回転だけなので use integer で IV 演算に寄せる（値は常に
+    # 0 <= x < 2^63 に収まる。マスクで 32bit に切り詰めてから次へ渡す）
+    use integer;
     my ($key, $counter, $nonce) = @_;
-
     die "key must be 32 bytes\n" unless defined $key && length $key == 32;
     die "nonce must be 12 bytes\n" unless defined $nonce && length $nonce == 12;
+    my ($k0, $k1, $k2, $k3, $k4, $k5, $k6, $k7) = unpack("V8", $key);
+    my ($n0, $n1, $n2) = unpack("V3", $nonce);
+    my $cb = $counter & 0xffffffff;
+    my ($x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7,
+        $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15);
+    my $t;
+    ' . $INIT_STATE . '
+    ' . _rounds_code() . '
+    return ' . $FINAL_PACK . ';
+} 1' or die $@;
 
-    my @st = (
-        @SIGMA,
-        unpack('V8', $key),
-        $counter & 0xffffffff,
-        unpack('V3', $nonce),
-    );
-    my @x = _rounds16(@st);
-
-    return pack 'V16', map { ($x[$_] + $st[$_]) & 0xffffffff } 0 .. 15;
-}
+# 任意長のデータをカウンタ $counter から鍵ストリームで XOR する。
+# ブロックごとに関数を呼ばず、鍵と nonce のロードも 1 回だけ。
+eval 'sub _chacha_xor {
+    use integer;    # chacha20_block と同じ理由
+    my ($key, $counter, $nonce, $data) = @_;
+    my ($k0, $k1, $k2, $k3, $k4, $k5, $k6, $k7) = unpack("V8", $key);
+    my ($n0, $n1, $n2) = unpack("V3", $nonce);
+    my $c = $counter & 0xffffffff;
+    my $len = length $data;
+    my ($x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7,
+        $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15);
+    my $t;
+    my $ks = "";
+    for (my $off = 0; $off < $len; $off += 64) {
+        my $cb = $c;
+        $c = ($c + 1) & 0xffffffff;
+        ' . $INIT_STATE . '
+        ' . _rounds_code() . '
+        $ks .= ' . $FINAL_PACK . ';
+    }
+    substr($ks, $len) = "" if length($ks) > $len;
+    return $data ^ $ks;
+} 1' or die $@;
 
 # ChaCha20 暗号（RFC 8439 §2.4。32bit カウンタ + 12 バイト nonce）。
 sub chacha20_xor {
     my ($key, $counter, $nonce, $data) = @_;
-
-    my $out = '';
-    my $len = length $data;
-    my $c   = $counter & 0xffffffff;
-
-    # 64 バイト境界のチャンクは長さ制限なしで XOR できる
-    my $full = $len - ($len % 64);
-    for (my $off = 0; $off < $full; $off += 64) {
-        $out .= substr($data, $off, 64) ^ chacha20_block($key, $c++, $nonce);
-    }
-    if ($full < $len) {
-        my $chunk = substr($data, $full);
-        my $ks    = chacha20_block($key, $c, $nonce);
-        $out .= substr($chunk ^ $ks, 0, length $chunk);
-    }
-    return $out;
+    return '' unless length $data;    # 旧実装も空入力ではブロック関数を呼ばない
+    die "key must be 32 bytes\n" unless defined $key && length $key == 32;
+    die "nonce must be 12 bytes\n" unless defined $nonce && length $nonce == 12;
+    return _chacha_xor($key, $counter, $nonce, $data);
 }
 
 # HChaCha20（draft-irtf-cfrg-xchacha §2.2）。XChaCha20 のサブキー導出用。
-sub hchacha20 {
+eval 'sub hchacha20 {
+    use integer;
     my ($key, $nonce16) = @_;
-
     die "key must be 32 bytes\n" unless defined $key && length $key == 32;
     die "nonce must be 16 bytes\n" unless defined $nonce16 && length $nonce16 == 16;
-
-    my @st = (@SIGMA, unpack('V8', $key), unpack('V4', $nonce16));
-    my @x = _rounds16(@st);
-
+    my ($k0, $k1, $k2, $k3, $k4, $k5, $k6, $k7) = unpack("V8", $key);
+    my ($n0, $n1, $n2, $n3) = unpack("V4", $nonce16);
+    my ($x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7,
+        $x8, $x9, $x10, $x11, $x12, $x13, $x14, $x15);
+    my $t;
+    $x0 = 0x61707865; $x1 = 0x3320646e; $x2 = 0x79622d32; $x3 = 0x6b206574;
+    ' . join('', map { "\$x$_ = \$k" . ($_ - 4) . ';' } 4 .. 11) . '
+    $x12 = $n0; $x13 = $n1; $x14 = $n2; $x15 = $n3;
+    ' . _rounds_code() . '
     # 初期 state は加算しない。先頭 4 ワードと末尾 4 ワードを LE 直列化して返す
-    return pack 'V8', @x[0 .. 3, 12 .. 15];
-}
+    return pack("V8", $x0, $x1, $x2, $x3, $x12, $x13, $x14, $x15);
+} 1' or die $@;
 
-# Poly1305（RFC 8439 §2.5）。16 バイトのタグを返す。
-# h / r を 26bit リム x 5 本（連続パッキング）で持つ。
-#   limb[i] = 130bit 値の bit 26i..26i+25
+# ---------------------------------------------------------------- Poly1305
+
+# RFC 8439 §2.5。16 バイトのタグを返す。
+# h / r を 26bit リム x 5 本で持つ。ブロックごとの _acc/_mul 呼び出しは展開して
+# リムをレキシカル変数のまま回す（14 引数の call/return を無くす）。
 sub poly1305 {
+    # 26bit リムの積は最大 ~1.3e15 で IV に収まる。負値も >> も出てこない
+    use integer;
     my ($key, $msg) = @_;
 
     die "key must be 32 bytes (r 16 + pad 16)\n" unless defined $key && length $key == 32;
@@ -175,30 +149,65 @@ sub poly1305 {
     $t[1] &= 0x0ffffffc;
     $t[2] &= 0x0ffffffc;
     $t[3] &= 0x0ffffffc;
-    my ($r0, $r1, $r2, $r3, $r4) = _load26(pack('V4', @t) . "\x00\x00\x00\x00", 0);
-    my ($s1, $s2, $s3, $s4) = map { $_ * 5 } ($r1, $r2, $r3, $r4);
+    my $r0 = $t[0] & 0x3ffffff;
+    my $r1 = (($t[0] >> 26) | ($t[1] <<  6)) & 0x3ffffff;
+    my $r2 = (($t[1] >> 20) | ($t[2] << 12)) & 0x3ffffff;
+    my $r3 = (($t[2] >> 14) | ($t[3] << 18)) & 0x3ffffff;
+    my $r4 = $t[3] >> 8;
+    my $s1 = $r1 * 5;
+    my $s2 = $r2 * 5;
+    my $s3 = $r3 * 5;
+    my $s4 = $r4 * 5;
 
     my @pad = unpack('V4', substr($key, 16, 16));
 
     my ($h0, $h1, $h2, $h3, $h4) = (0, 0, 0, 0, 0);
-    my $pos = 0;
-    my $len = length $msg;
 
-    while ($len - $pos >= 16) {
-        ($h0, $h1, $h2, $h3, $h4) =
-            _acc($h0, $h1, $h2, $h3, $h4, substr($msg, $pos, 16), 1);
-        ($h0, $h1, $h2, $h3, $h4) =
-            _mul($h0, $h1, $h2, $h3, $h4, $r0, $r1, $r2, $r3, $r4, $s1, $s2, $s3, $s4);
-        $pos += 16;
+    my $len   = length $msg;
+    my $nfull = $len >> 4;
+    my $rem   = $len & 15;
+
+    # 16 バイト境界のブロックはワード 4 本ずつ一括で取り出す
+    my @w = unpack('V*', $msg);
+    # unpack は端数ブロックの先頭 4 の倍数バイトも含むので落とす
+    splice(@w, $nfull * 4) if $rem;
+    if ($rem) {
+        # 端数ブロック: msg || 0x01 || 0x00...
+        my $tail = substr($msg, $nfull * 16) . "\x01";
+        $tail .= "\x00" x (16 - length $tail) if length $tail < 16;
+        push @w, unpack('V4', $tail);
     }
 
-    # 端数ブロック: msg || 0x01 || 0x00... （hibit なし）
-    if ($pos < $len) {
-        my $tail = substr($msg, $pos) . "\x01";
-        $tail .= "\x00" x (16 - length $tail) if length $tail < 16;
-        ($h0, $h1, $h2, $h3, $h4) = _acc($h0, $h1, $h2, $h3, $h4, $tail, 0);
-        ($h0, $h1, $h2, $h3, $h4) =
-            _mul($h0, $h1, $h2, $h3, $h4, $r0, $r1, $r2, $r3, $r4, $s1, $s2, $s3, $s4);
+    my $hibit  = 1;              # 2^128 の位置（端数ブロックだけ 0）
+    my $nw     = @w;
+    my $tailat = $nfull * 4;
+    for (my $i = 0; $i < $nw; $i += 4) {
+        $hibit = 0 if $rem && $i == $tailat;
+
+        my $w0 = $w[$i];
+        my $w1 = $w[$i + 1];
+        my $w2 = $w[$i + 2];
+        my $w3 = $w[$i + 3];
+
+        $h0 +=  $w0                      & 0x3ffffff;
+        $h1 += (($w0 >> 26) | ($w1 <<  6)) & 0x3ffffff;
+        $h2 += (($w1 >> 20) | ($w2 << 12)) & 0x3ffffff;
+        $h3 += (($w2 >> 14) | ($w3 << 18)) & 0x3ffffff;
+        $h4 += (($w3 >>  8) | ($hibit << 24));
+
+        my $d0 = $h0 * $r0 + $h1 * $s4 + $h2 * $s3 + $h3 * $s2 + $h4 * $s1;
+        my $d1 = $h0 * $r1 + $h1 * $r0 + $h2 * $s4 + $h3 * $s3 + $h4 * $s2;
+        my $d2 = $h0 * $r2 + $h1 * $r1 + $h2 * $r0 + $h3 * $s4 + $h4 * $s3;
+        my $d3 = $h0 * $r3 + $h1 * $r2 + $h2 * $r1 + $h3 * $r0 + $h4 * $s4;
+        my $d4 = $h0 * $r4 + $h1 * $r3 + $h2 * $r2 + $h3 * $r1 + $h4 * $r0;
+
+        my $c = $d0 >> 26; $h0 = $d0 & 0x3ffffff;
+        $d1 += $c; $c = $d1 >> 26; $h1 = $d1 & 0x3ffffff;
+        $d2 += $c; $c = $d2 >> 26; $h2 = $d2 & 0x3ffffff;
+        $d3 += $c; $c = $d3 >> 26; $h3 = $d3 & 0x3ffffff;
+        $d4 += $c; $c = $d4 >> 26; $h4 = $d4 & 0x3ffffff;
+        $h0 += $c * 5; $c = $h0 >> 26; $h0 &= 0x3ffffff;
+        $h1 += $c;
     }
 
     # フルキャリー
@@ -235,61 +244,13 @@ sub poly1305 {
     return pack 'V4', $w0, $w1, $w2, $w3;
 }
 
-# バイト列（16 バイト + hibit）を 130bit 値として h に加算する。
-# hibit は 2^128 の位置（最終ブロックでは 0）。
-sub _acc {
-    my ($h0, $h1, $h2, $h3, $h4, $block, $hibit) = @_;
-
-    my @t = unpack('V4', $block);
-    $h0 +=  $t[0]                       & 0x3ffffff;
-    $h1 += (($t[0] >> 26) | ($t[1] <<  6)) & 0x3ffffff;
-    $h2 += (($t[1] >> 20) | ($t[2] << 12)) & 0x3ffffff;
-    $h3 += (($t[2] >> 14) | ($t[3] << 18)) & 0x3ffffff;
-    $h4 += (($t[3] >>  8) | ($hibit << 24));
-
-    return ($h0, $h1, $h2, $h3, $h4);
-}
-
-# テスト用: 連続 26bit パッキングでリムを取り出す（hibit あり）。
-sub _load26 {
-    my ($bytes, $hibit) = @_;
-    my @t = unpack('V4', substr($bytes, 0, 16));
-    return (
-        $t[0] & 0x3ffffff,
-        (($t[0] >> 26) | ($t[1] <<  6)) & 0x3ffffff,
-        (($t[1] >> 20) | ($t[2] << 12)) & 0x3ffffff,
-        (($t[2] >> 14) | ($t[3] << 18)) & 0x3ffffff,
-        (($t[3] >>  8) | (($hibit ? 1 : 0) << 24)),
-    );
-}
-
-# h *= r mod (2^130 - 5)。リムは 26bit だが直前の繰り上がりで
-# h1 が 2^26+1 まで伸びることがある。積は 2^52 x 5 < 2^55 で 64bit に収まる。
-sub _mul {
-    my ($h0, $h1, $h2, $h3, $h4, $r0, $r1, $r2, $r3, $r4, $s1, $s2, $s3, $s4) = @_;
-
-    my $d0 = $h0 * $r0 + $h1 * $s4 + $h2 * $s3 + $h3 * $s2 + $h4 * $s1;
-    my $d1 = $h0 * $r1 + $h1 * $r0 + $h2 * $s4 + $h3 * $s3 + $h4 * $s2;
-    my $d2 = $h0 * $r2 + $h1 * $r1 + $h2 * $r0 + $h3 * $s4 + $h4 * $s3;
-    my $d3 = $h0 * $r3 + $h1 * $r2 + $h2 * $r1 + $h3 * $r0 + $h4 * $s4;
-    my $d4 = $h0 * $r4 + $h1 * $r3 + $h2 * $r2 + $h3 * $r1 + $h4 * $r0;
-
-    my $c = $d0 >> 26; $h0 = $d0 & 0x3ffffff;
-    $d1 += $c; $c = $d1 >> 26; $h1 = $d1 & 0x3ffffff;
-    $d2 += $c; $c = $d2 >> 26; $h2 = $d2 & 0x3ffffff;
-    $d3 += $c; $c = $d3 >> 26; $h3 = $d3 & 0x3ffffff;
-    $d4 += $c; $c = $d4 >> 26; $h4 = $d4 & 0x3ffffff;
-    $h0 += $c * 5; $c = $h0 >> 26; $h0 &= 0x3ffffff;
-    $h1 += $c;
-
-    return ($h0, $h1, $h2, $h3, $h4);
-}
-
+# 16 バイト境界までのゼロ詰め（引数はバイト数。AesGcm 側の同名関数と揃える）
 sub _pad16 {
-    my ($data) = @_;
-    my $mod = length($data) % 16;
+    my $mod = $_[0] % 16;
     return $mod ? ("\x00" x (16 - $mod)) : '';
 }
+
+# ---------------------------------------------------------------- AEAD
 
 # ChaCha20-Poly1305（IETF, 12 バイト nonce）。
 sub aead_chacha20poly1305_ietf_encrypt {
@@ -325,6 +286,16 @@ sub aead_xchacha20poly1305_ietf_decrypt {
     return _aead_ietf_decrypt($data, $aad, $nonce12, $subkey);
 }
 
+# AEAD の MAC 入力: aad || pad || ct || pad || len(aad) || len(ct)
+sub _mac_data {
+    my ($aad, $ct) = @_;
+    my $clen = length $ct;
+    my $tail = pack('Q<Q<', length($aad), $clen);
+    # メディアのパケットは aad なし。空文字を連結しない分だけコピーが減る
+    return $ct . _pad16($clen) . $tail if $aad eq '';
+    return $aad . _pad16(length $aad) . $ct . _pad16($clen) . $tail;
+}
+
 sub _aead_ietf {
     my ($plaintext, $aad, $nonce12, $key, $with_tag) = @_;
 
@@ -335,11 +306,7 @@ sub _aead_ietf {
     # 暗号化はカウンタ 1 から
     my $ct = chacha20_xor($key, 1, $nonce12, $plaintext);
 
-    my $mac_data = $aad . _pad16($aad)
-                 . $ct . _pad16($ct)
-                 . pack('Q< Q<', length($aad), length $ct);
-
-    my $tag = poly1305($otk, $mac_data);
+    my $tag = poly1305($otk, _mac_data($aad, $ct));
     return $with_tag ? $ct . $tag : $ct;
 }
 
@@ -354,12 +321,8 @@ sub _aead_ietf_decrypt {
 
     my $otk = substr(chacha20_block($key, 0, $nonce12), 0, 32);
 
-    my $mac_data = $aad . _pad16($aad)
-                 . $ct . _pad16($ct)
-                 . pack('Q< Q<', length($aad), length $ct);
-
     die "Poly1305 authentication failed\n"
-        unless poly1305($otk, $mac_data) eq $tag;
+        unless poly1305($otk, _mac_data($aad, $ct)) eq $tag;
 
     return chacha20_xor($key, 1, $nonce12, $ct);
 }

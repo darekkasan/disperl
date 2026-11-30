@@ -15,6 +15,11 @@ sub uleB128_decode { goto &uleb128_decode }
 # unencrypted ranges で使う（dave-protocol.md: ULEB128 Encoding）。
 sub uleb128_encode {
     my ($value) = @_;
+
+    # メディアの nonce は 1 フレームごとに 1 ずつ増えるので、まず 1〜2 バイトを即返す
+    return chr($value) if $value < 0x80;
+    return chr(0x80 | ($value & 0x7f)) . chr($value >> 7) if $value < 0x4000;
+
     my $out = '';
     while ($value >= 0x80) {
         $out .= chr(0x80 | ($value & 0x7F));
@@ -28,15 +33,21 @@ sub uleb128_encode {
 sub uleb128_decode {
     my ($buf, $offset) = @_;
     $offset //= 0;
-    my $value = 0;
-    my $shift = 0;
-    my $len   = 0;
+    my $blen = length $buf;
+    die "ULEB128: truncated input\n" if $offset >= $blen;
+
+    my $value = ord substr($buf, $offset, 1);
+    return ($value, 1) if $value < 0x80;    # ほぼ全フレームがここ
+
+    $value &= 0x7f;
+    my $shift = 7;
+    my $len   = 1;
     while (1) {
-        die "ULEB128: truncated input\n" if $offset + $len >= length($buf);
-        my $b = ord(substr($buf, $offset + $len, 1));
+        die "ULEB128: truncated input\n" if $offset + $len >= $blen;
+        my $b = ord substr($buf, $offset + $len, 1);
         $value |= ($b & 0x7F) << $shift;
         $len++;
-        last if ($b & 0x80) == 0;
+        last if $b < 0x80;
         $shift += 7;
         die "ULEB128: too long\n" if $shift > 28;
     }
