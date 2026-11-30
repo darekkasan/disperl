@@ -48,6 +48,43 @@ my $MAX_RECV_PER_PUMP = 20;
 # 送信がこれ以上遅れたら追い上げずに現在時刻へ合わせる（音声の早送り防止）
 my $MAX_SEND_LAG = 0.5;
 
+# voice gateway v8 の close code（Discord ドキュメント + discord.py
+# voice_state.py:676-733）。数値だけだと原因が分からないので名前も出す。
+my %CLOSE_NAME = (
+    1000 => 'normal closure',
+    4001 => 'unknown opcode',
+    4002 => 'decode error',
+    4003 => 'not authenticated',
+    4004 => 'authentication failed',
+    4005 => 'already authenticated',
+    4006 => 'session no longer valid',
+    4007 => 'invalid seq',
+    4008 => 'rate limited',
+    4009 => 'session timed out',
+    4010 => 'unknown protocol',
+    4011 => 'disconnected',
+    4012 => 'voice server not found',
+    4013 => 'unknown protocol',
+    4014 => 'voice server crashed / migrated',
+    4015 => 'voice server crashed',
+    4016 => 'unknown protocol',
+    4017 => 'unknown protocol',
+    4018 => 'unknown protocol',
+    4019 => 'unknown protocol',
+    4020 => 'bad request',
+    4021 => 'rate limited',
+    4022 => 'call terminated',
+);
+
+# Resume しても復帰できない code。これは同じ endpoint に繋ぎ直しても
+# 4006 になるだけなので、セッションを捨てて owner に新しい
+# token+endpoint で入り直させる（voice server 移行にもこれで追従する）。
+my %CLOSE_NO_RESUME = map { $_ => 1 } (4006, 4009, 4014, 4015, 4016, 4017, 4021, 4022);
+
+# 同一セッションで Resume を試す上限と、失敗後の最短待ち（秒）
+my $MAX_RESUME_TRIES = 2;
+my $RESUME_BACKOFF   = 2;
+
 sub new {
     my ($class, %args) = @_;
 
@@ -75,6 +112,8 @@ sub new {
         seq_seen         => -1,          # v8 の buffered resume 用（受信メッセージの seq）
         resuming         => 0,
         last_seq_ack     => -1,          # heartbeat の seq_ack（初期は -1 / null）
+        resume_tries     => 0,           # このセッションでの Resume 試行回数
+        resume_after     => 0,           # これより前は Resume しない（秒）
 
         source           => undef,
         paused           => 0,
@@ -135,9 +174,8 @@ sub connect {
 sub _connect_once {
     my ($self) = @_;
 
-    my $endpoint = $self->{endpoint};
-    $endpoint =~ s{^[a-z]+://}{};
-    $endpoint .= ':443' if $endpoint !~ /:\d+\z/;
+    my $endpoint = $self->_endpoint_str;
+    $self->_debug("connect endpoint=$endpoint session=" . ($self->{session_id} // 'undef'));
 
     my $ws = $self->{ws_class}->connect(
         url     => "wss://$endpoint/?v=8",
@@ -204,6 +242,9 @@ sub _connect_once {
     $self->{next_frame_at} = 0;
     $self->{awaiting_ack}  = 0;
     $self->{last_seq_ack}  = -1;
+    # 新しいセッションなので Resume の試行回数も戻す
+    $self->{resume_tries}  = 0;
+    $self->{resume_after}  = 0;
     # 新しいセッションなので、op 22 (execute_transition) が来るまでは平文で送る
     $self->{dave_send_active} = 0;
     $self->{dave_transitions} = {};
@@ -348,13 +389,15 @@ sub pump {
         }
         last unless $frame;
         if ($frame->{opcode} == 8) {
-            warn "[voice] WS close frame: code=" . ($frame->{code} // '?') . "\n";
-            # 4006 = セッション無効 → Resume は試さず、セッションを破棄して切断扱いにする
-            if (defined $frame->{code} && $frame->{code} == 4006) {
-                $self->{session_id} = undef;
-                $self->{seq_seen}   = undef;
-            }
-            $self->_reconnect('voice ws closed (code ' . ($frame->{code} // '?') . ')');
+            my $code = $frame->{code};
+            my $name = defined $code ? ($CLOSE_NAME{$code} // 'unknown') : 'no code';
+            warn "[voice] WS close frame: code=" . ($code // '?') . " ($name)"
+                . (defined $frame->{reason} && length $frame->{reason}
+                    ? " reason=$frame->{reason}" : '')
+                . ' endpoint=' . $self->_endpoint_str . "\n";
+            # 4006/4009/4014 など Resume で戻れない code は _reconnect 側で
+            # セッションを捨てて disconnected を報告する
+            $self->_reconnect('voice ws closed (code ' . ($code // '?') . ')', code => $code);
             return;
         }
         if ($frame->{opcode} == 2) {
@@ -784,31 +827,109 @@ sub _parse_discovery {
     return ($ip, $port);
 }
 
-# 接続が切れたら Resume を試み、無理なら disconnected を報告する。
+# 接続が切れたら復旧する。Resume で戻れる code だけ 1 回 Resume し、
+# それ以外（4006/4009/4014-4017/4022 など）はセッションを丸ごと捨てて
+# disconnected を報告する。owner は新しい token+endpoint で入り直すので、
+# voice server が移行しても古い endpoint に戻ることはない。
+# 戻り値 1 = Resume で復帰、0 = セッション破棄（owner の再 identify 待ち）。
 sub _reconnect {
-    my ($self, $reason) = @_;
+    my ($self, $reason, %opt) = @_;
 
     my $ws = $self->{ws};
     $self->{ws} = undef;
     eval { $ws->close(1000) } if $ws;
 
-    # セッションが無効（4006 などで破棄済み）なら Resume は試さない
-    unless (defined $self->{session_id}) {
-        $self->{state} = 'disconnected';
-        my $cb = $self->{on_state};
-        if ($cb) { my $ok = eval { $cb->('disconnected', $reason); 1 }; $self->_report($@) unless $ok; }
-        return 0;
+    my $code  = $opt{code};
+    my $now   = time;
+    my $tries = $self->{resume_tries} // 0;
+
+    my $can_resume = defined $self->{session_id}
+        && defined $self->{secret_key}
+        && !$self->_resume_pointless($code)
+        && $tries < $MAX_RESUME_TRIES
+        && $now >= ($self->{resume_after} // 0);
+
+    if ($can_resume) {
+        $self->{resume_tries} = $tries + 1;
+        $self->{resume_after} = $now + $RESUME_BACKOFF * ($tries + 1);
+        $self->{resume_error} = undef;
+        if ($self->_resume) {
+            # 成功したら試行回数を戻す（次に落ちても 1 回は Resume できる）
+            $self->{resume_tries} = 0;
+            $self->{resume_after} = 0;
+            $self->_report("voice: reconnected ($reason)");
+            return 1;
+        }
+        # Resume 自体が落ちた（4006/4009 など）。理由に残す
+        $reason .= ' / resume failed: ' . ($self->{resume_error} // 'unknown');
+    } elsif (!$self->_resume_pointless($code) && defined $code) {
+        $self->_debug("resume skipped: tries=$tries next=" . ($self->{resume_after} // 0));
     }
 
-    if ($self->_resume) {
-        $self->_report("voice: reconnected ($reason)");
-        return 1;
-    }
+    return $self->_teardown($reason);
+}
+
+# close code が Resume で復帰できない種類か。
+sub _resume_pointless {
+    my ($self, $code) = @_;
+    return 0 unless defined $code && $code =~ /\A\d+\z/;
+    return $CLOSE_NO_RESUME{$code} ? 1 : 0;
+}
+
+# セッション固有の状態を全部捨てて disconnected を報告する。
+# endpoint/token は owner が新しい VOICE_SERVER_UPDATE で入れ替える。
+sub _teardown {
+    my ($self, $reason) = @_;
+
+    $self->_debug('teardown endpoint=' . $self->_endpoint_str
+        . ' session=' . ($self->{session_id} // 'undef'));
+
+    my $ws = $self->{ws};
+    $self->{ws} = undef;
+    eval { $ws->close(1000) } if $ws;
+    my $udp = $self->{udp};
+    $self->{udp} = undef;
+    eval { $udp->close } if $udp && eval { $udp->can('close') };
+
+    # セッション・transport の状態は次のセッションに持ち越さない
+    $self->{session_id}   = undef;
+    $self->{seq_seen}     = undef;
+    $self->{last_seq_ack} = -1;
+    $self->{secret_key}   = undef;
+    $self->{ssrc}         = undef;
+    $self->{ready_ip}     = undef;
+    $self->{ready_port}   = undef;
+    $self->{speaking}     = 0;
+    $self->{awaiting_ack} = 0;
+    $self->{resuming}     = 0;
+    $self->{resume_tries} = 0;
+    $self->{resume_after} = 0;
+    # DAVE は新セッションで作り直す（group_id は VC id なので変わらない）
+    $self->{dave_enabled}     = 0;
+    $self->{dave_version}     = 0;
+    $self->{dave_send_active} = 0;
+    $self->{dave_transitions} = {};
 
     $self->{state} = 'disconnected';
-    my $cb = $self->{on_state};
-    if ($cb) { my $ok = eval { $cb->('disconnected', $reason); 1 }; $self->_report($@) unless $ok; }
+    if (my $cb = $self->{on_state}) {
+        my $ok = eval { $cb->('disconnected', $reason); 1 };
+        $self->_report($@) unless $ok;
+    }
     return 0;
+}
+
+# 実際に接続する endpoint（host:port 正規化）。ログと Resume で共用する。
+sub _endpoint_str {
+    my ($self) = @_;
+    my $ep = $self->{endpoint} // '';
+    $ep =~ s{^[a-z]+://}{};
+    $ep .= ':443' if $ep !~ /:\d+\z/;
+    return $ep;
+}
+
+sub _debug {
+    my ($self, $msg) = @_;
+    warn "[voice] $msg\n" if $ENV{DISPERL_VOICE_DEBUG};
 }
 
 # 新しい WS で op 7 Resume。成功なら op 9 Resumed で ready に戻る。
@@ -818,9 +939,8 @@ sub _resume {
 
     return 0 unless $self->{secret_key};
 
-    my $endpoint = $self->{endpoint};
-    $endpoint =~ s{^[a-z]+://}{};
-    $endpoint .= ':443' if $endpoint !~ /:\d+\z/;
+    my $endpoint = $self->_endpoint_str;
+    $self->_debug("resume endpoint=$endpoint session=" . ($self->{session_id} // 'undef'));
 
     my $ok = eval {
         my $ws = $self->{ws_class}->connect(
@@ -846,13 +966,11 @@ sub _resume {
     unless ($ok) {
         my $err = $@ || 'resume failed';
         $err =~ s/\s+\z//;
-        # 4006 = セッション無効 → session_id を破棄して MusicBot 側で新しいセッションを開始させる
-        if ($err =~ /4006/) {
-            $self->{session_id} = undef;
-            $self->{seq_seen}   = undef;
-        }
+        $self->{resume_error} = $err;
         $self->_report("voice resume failed: $err");
+        my $ws = $self->{ws};
         $self->{ws} = undef;
+        eval { $ws->close(1000) } if $ws;
     }
     return $ok ? 1 : 0;
 }
