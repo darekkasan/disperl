@@ -333,8 +333,8 @@ subtest 'heartbeat format' => sub {
     my ($hb) = $ws->find_sent(3);
     ok $hb, 'heartbeat sent';
     ok $hb->{d}{t} > 0, 'heartbeat has t (ms)';
-    # 仕様: バイナリ未受信のうちは seq_ack は -1（discord.py の初期値と同じ）
-    is $hb->{d}{seq_ack}, -1, 'seq_ack is -1 until a binary frame is received';
+    # 仕様: バイナリ未受信のうちは seq_ack は null（discord.py 準拠）
+    is $hb->{d}{seq_ack}, undef, 'seq_ack is null until a binary frame is received';
 
     # バイナリ（seq=7, op=25）を 1 つ受けるとその seq を返す
     $v->_handle_binary(pack('nC', 7, 25) . "\x00");

@@ -111,7 +111,7 @@ sub new {
         awaiting_ack     => 0,
         seq_seen         => -1,          # v8 の buffered resume 用（受信メッセージの seq）
         resuming         => 0,
-        last_seq_ack     => -1,          # heartbeat の seq_ack（初期は -1 / null）
+        last_seq_ack     => undef,       # heartbeat の seq_ack（未受信のうちは null）
         resume_tries     => 0,           # このセッションでの Resume 試行回数
         resume_after     => 0,           # これより前は Resume しない（秒）
 
@@ -241,7 +241,7 @@ sub _connect_once {
     $self->{speaking}      = 0;
     $self->{next_frame_at} = 0;
     $self->{awaiting_ack}  = 0;
-    $self->{last_seq_ack}  = -1;
+    $self->{last_seq_ack}  = undef;
     # 新しいセッションなので Resume の試行回数も戻す
     $self->{resume_tries}  = 0;
     $self->{resume_after}  = 0;
@@ -425,10 +425,10 @@ sub pump {
     }
 
     if ($now >= $self->{next_heartbeat}) {
-        my $seq_ack = defined($self->{last_seq_ack}) ? $self->{last_seq_ack} : -1;
+        # 受信 seq がまだ無いうちは null（discord.py 準拠）
         $self->_send({ op => 3, d => {
             t       => int($now * 1000),
-            seq_ack => $seq_ack,
+            seq_ack => $self->{last_seq_ack},
         }});
         $self->{awaiting_ack}    = 1;
         $self->{last_heartbeat_at} = $now;
@@ -894,7 +894,7 @@ sub _teardown {
     # セッション・transport の状態は次のセッションに持ち越さない
     $self->{session_id}   = undef;
     $self->{seq_seen}     = undef;
-    $self->{last_seq_ack} = -1;
+    $self->{last_seq_ack} = undef;
     $self->{secret_key}   = undef;
     $self->{ssrc}         = undef;
     $self->{ready_ip}     = undef;
