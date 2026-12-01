@@ -149,7 +149,8 @@ sub _ffmpeg_argv {
         # application audio: libopus を音楽向けに固定（voip 既定だと音楽の高域が落ちる）
         '-c:a', 'libopus',
         '-b:a', sprintf('%dk', int($self->{bitrate} / 1000)),
-        qw(-application audio -vbr on -frame_duration 20 -f ogg pipe:1),
+        # constrained: 瞬間的なビットレート超過を作らない（VC の上限を踏み抜かない）
+        qw(-application audio -vbr constrained -frame_duration 20 -f ogg pipe:1),
     ];
 }
 
