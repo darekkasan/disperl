@@ -145,7 +145,8 @@ sub start {
         '-i', $self->{url},
         qw(-vn -ac 2 -ar 48000 -map_metadata -1),
         ($self->{volume} != 1.0 ? ('-filter:a', 'volume=' . $self->{volume}) : ()),
-        qw(-c:a libopus -b:a 128k -frame_duration 20 -f ogg pipe:1),
+        # application audio: libopus を音楽向けに固定（voip 既定だと音質が落ちる）
+        qw(-c:a libopus -b:a 160k -application audio -vbr on -frame_duration 20 -f ogg pipe:1),
     );
 
     my $pid = open(my $fh, '-|', @cmd)
