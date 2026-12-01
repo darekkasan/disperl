@@ -39,9 +39,13 @@
   CLI（`test.pl event-webhooks`）
 - Webhook 実行の `with_components`（`components` 送信時に自動付与。`0` で無効化）
 - 小ネタモジュール（`Disperl::Fun`）: おみくじ・8ball・好感度診断
-  （love は旧 ちぇんbot の SHA256 圧縮アルゴリズムの移植。順序不変・決定的）と
+  （love は順序不変・決定的）と
   CLI（`test.pl fun-*`）とサンプル（`examples/fun_bot.pl`）
 - Gateway のプレゼンス文ローテーター（`rotate_presence` / `stop_rotate_presence`）
+- Gateway のタイマー（`every` / `after` / `cancel_timer` / `cancel_all_timers`）—
+  run ループに乗る定期処理。接続中のみ発火・エラーは隔離・名前付きで冪等登録可
+- 多機能 Bot のサンプル: スラッシュ + prefix コマンド・
+  統計の JSON 永続化（タイマーでフラッシュ）・welcome / ブースト通知・VC 滞在追跡
 - MIT License での公開（`LICENSE`）
 - 動作確認 CLI（`test.pl`）と実行サンプル（`examples/` 16 本）:
   REST（送信 / embed / 投票 / 添付 / Components V2 / ページネーション / フォーラム）・
@@ -55,6 +59,8 @@
 
 - WebSocket のマスクキー / `Sec-WebSocket-Key` の乱数源を強化
   （`/dev/urandom` → `Crypt::URandom` → ハッシュ混合フォールバック）
+- Gateway の受信待ちに 1 秒の上限を追加（`stop` / Ctrl+C の応答性改善。
+  Windows はシグナルで select / sysread を中断できないため）
 - 受信メッセージの上限を追加（`max_message_size`、既定 32 MiB。`0` で無制限）
   と制御フレーム（125 バイト以下）の検証
 - URL に埋め込む ID / トークンの文字種を送信前に検証（数字・base64url のみ）
