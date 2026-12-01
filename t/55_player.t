@@ -47,6 +47,17 @@ sub _find_ffmpeg {
     return undef;
 }
 
+# ---- ffmpeg の引数（ffmpeg 本体は不要） ----
+# VC のビットレートをそのまま -b:a に渡し、範囲外は clamp する
+for my $case ([96_000, '96k'], [160_000, '160k'], [8_000, '32k'], [9_999_999, '384k']) {
+    my ($want_bitrate, $want) = @$case;
+    my ($p) = Disperl::Voice::Player->new(
+        url => 'https://example.com/a.ogg', backend => 'ffmpeg', bitrate => $want_bitrate);
+    my @argv = @{ $p->_ffmpeg_argv };
+    my ($i) = grep { $argv[$_] eq '-b:a' } 0 .. $#argv;
+    is($argv[ $i + 1 ] // '', $want, "bitrate $want_bitrate -> $want");
+}
+
 # ffmpeg が無い環境では音源を生成できないので、この区間はまとめて skip する
 SKIP: {
     skip 'ffmpeg が見つからないため音源生成テストをスキップ', 16 unless $ffmpeg;

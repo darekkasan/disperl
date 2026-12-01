@@ -46,6 +46,12 @@ sub new {
     $volume = 0   if $volume < 0;
     $volume = 2.0 if $volume > 2.0;
 
+    # エンコードのビットレート（bps）。VC の bitrate を渡す想定で、
+    # 未指定なら 160k。passthrough では使わない。
+    my $bitrate = $args{bitrate} // 160_000;
+    $bitrate = 32_000  if $bitrate < 32_000;
+    $bitrate = 384_000 if $bitrate > 384_000;
+
     my $force_passthrough = delete $args{force_passthrough} // 0;
 
     my $backend = lc($args{backend} // 'auto');
@@ -65,6 +71,7 @@ sub new {
         backend  => $backend,
         seek     => ($args{seek} // 0) + 0,          # 再開位置（秒）。ffmpeg 時のみ有効
         volume   => $volume,
+        bitrate  => $bitrate,
         ffmpeg   => $args{ffmpeg} || $ENV{FFMPEG_PATH} || 'ffmpeg',
         timeout  => $args{timeout} // 20,
 
@@ -125,6 +132,27 @@ sub url      { $_[0]->{url} }
 sub volume   { $_[0]->{volume} }
 sub backend  { $_[0]->{backend} }
 
+# ffmpeg の引数。テストから中身を確認できるよう start から切り出している。
+sub _ffmpeg_argv {
+    my ($self) = @_;
+
+    my $is_url = $self->{url} =~ m{^[a-z][a-z0-9+.-]*://};
+    return [
+        $self->{ffmpeg},
+        qw(-hide_banner -loglevel error -nostdin),
+        # reconnect はネットワーク入力専用（ローカルファイルではエラーになる）
+        ($is_url ? (qw(-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10)) : ()),
+        ($self->{seek} > 0 ? ('-ss', $self->{seek}) : ()),
+        '-i', $self->{url},
+        qw(-vn -ac 2 -ar 48000 -map_metadata -1),
+        ($self->{volume} != 1.0 ? ('-filter:a', 'volume=' . $self->{volume}) : ()),
+        # application audio: libopus を音楽向けに固定（voip 既定だと音楽の高域が落ちる）
+        '-c:a', 'libopus',
+        '-b:a', sprintf('%dk', int($self->{bitrate} / 1000)),
+        qw(-application audio -vbr on -frame_duration 20 -f ogg pipe:1),
+    ];
+}
+
 # 取得を開始する。passthrough ならファイル/URL を開くだけ（OpusHead 検査は
 # 最初の読み込みで）。ffmpeg なら ffmpeg を起動する。
 sub start {
@@ -134,20 +162,8 @@ sub start {
         return $self->_open_passthrough;
     }
 
-    my $is_url = $self->{url} =~ m{^[a-z][a-z0-9+.-]*://};
     _debug("ffmpeg path: [$self->{ffmpeg}]");
-    my @cmd = (
-        $self->{ffmpeg},
-        qw(-hide_banner -loglevel error -nostdin),
-        # reconnect はネットワーク入力専用（ローカルファイルではエラーになる）
-        ($is_url ? (qw(-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 10)) : ()),
-        ($self->{seek} > 0 ? ('-ss', $self->{seek}) : ()),
-        '-i', $self->{url},
-        qw(-vn -ac 2 -ar 48000 -map_metadata -1),
-        ($self->{volume} != 1.0 ? ('-filter:a', 'volume=' . $self->{volume}) : ()),
-        # application audio: libopus を音楽向けに固定（voip 既定だと音質が落ちる）
-        qw(-c:a libopus -b:a 160k -application audio -vbr on -frame_duration 20 -f ogg pipe:1),
-    );
+    my @cmd = @{ $self->_ffmpeg_argv };
 
     my $pid = open(my $fh, '-|', @cmd)
         or die "ffmpeg の起動に失敗: $!\n";
