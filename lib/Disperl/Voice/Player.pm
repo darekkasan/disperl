@@ -52,6 +52,9 @@ sub new {
     $bitrate = 32_000  if $bitrate < 32_000;
     $bitrate = 384_000 if $bitrate > 384_000;
 
+    # cbr: 1 フレームのサイズを固定する（瞬間的なビットレート超過を作らない）。
+    my $cbr = $args{cbr} ? 1 : 0;
+
     my $force_passthrough = delete $args{force_passthrough} // 0;
 
     my $backend = lc($args{backend} // 'auto');
@@ -72,6 +75,7 @@ sub new {
         seek     => ($args{seek} // 0) + 0,          # 再開位置（秒）。ffmpeg 時のみ有効
         volume   => $volume,
         bitrate  => $bitrate,
+        cbr      => $cbr,
         ffmpeg   => $args{ffmpeg} || $ENV{FFMPEG_PATH} || 'ffmpeg',
         timeout  => $args{timeout} // 20,
 
@@ -149,8 +153,11 @@ sub _ffmpeg_argv {
         # application audio: libopus を音楽向けに固定（voip 既定だと音楽の高域が落ちる）
         '-c:a', 'libopus',
         '-b:a', sprintf('%dk', int($self->{bitrate} / 1000)),
-        # constrained: 瞬間的なビットレート超過を作らない（VC の上限を踏み抜かない）
-        qw(-application audio -vbr constrained -frame_duration 20 -f ogg pipe:1),
+        # CBR はフレーム長が固定になり、瞬間的なビットレート超過が起きない
+        # （VC の上限を踏み抜かない）。constrained は平均だけ揃える。
+        qw(-application audio -frame_duration 20),
+        ($self->{cbr} ? qw(-vbr off) : qw(-vbr constrained)),
+        qw(-f ogg pipe:1),
     ];
 }
 
