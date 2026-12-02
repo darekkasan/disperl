@@ -710,8 +710,24 @@ sub _send_opus {
     my $encrypted = aead_xchacha20poly1305_ietf_encrypt(
         $payload, $header, $nonce, $self->{secret_key});
 
-    my $sent = $self->{udp}->send($header . $encrypted . substr($nonce, 0, 4));
+    my $pkt  = $header . $encrypted . substr($nonce, 0, 4);
+    my $sent = $self->{udp}->send($pkt);
     $self->_report("voice: udp send failed: $!") unless defined $sent;
+    $self->_report("voice: udp short send " . ($sent // 0) . "/" . length($pkt))
+        if defined $sent && $sent != length $pkt;
+
+    # 送信トレース（DISPERL_OPUS_TRACE=path）。ペーシングと欠落の実測用。
+    if (my $trace = $ENV{DISPERL_OPUS_TRACE}) {
+        my $tf = $self->{_trace_fh};
+        if (!$tf) {
+            if (open my $nh, '>>', $trace) {
+                $nh->autoflush(1);
+                $tf = $self->{_trace_fh} = $nh;
+            }
+        }
+        printf {$tf} "%.6f %d %d %d\n", time, $self->{seq}, length($opus), length($pkt)
+            if $tf;
+    }
 
     $self->{seq}       = ($self->{seq} + 1) & 0xffff;
     $self->{timestamp} = ($self->{timestamp} + $TIMESTAMP_INC) & 0xffffffff;
