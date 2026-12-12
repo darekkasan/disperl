@@ -29,7 +29,8 @@ our @EXPORT_OK = qw(p256_keygen p256_pubkey p256_ecdh p256_sign p256_verify
 my $B = fe_from_int('5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b');
 
 # 群の位数 n（16 進）
-my $N_HEX = 'ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551';
+my $N = fe_from_int(sc_n_hex());
+my $P_MINUS_N = fe_sub(fe_p(), $N);
 
 # ---------------------------------------------------------------- 定数（起動時に 1 回だけ変換）
 # fe_from_int / to_mont は 1ms 級なので、点演算のループ内では絶対に呼ばない。
@@ -185,33 +186,37 @@ sub _hex_bits {
     return [ reverse split //, $str ];
 }
 
-# 固定ベース k*G。検証では 2 点を足すまでアフィン化を遅延する。
+# 固定ベース k*G の 1 列。署名検証では Q の倍点列の末尾に合流させる。
+sub _comb_add {
+    my ($acc, $tbl, $bit, $i) = @_;
+    for my $b (0 .. 3) {
+        my $a = 0;
+        my $offset = $i + 13 * $b;
+        for my $j (0 .. 4) {
+            $a |= 1 << $j if $bit->[$offset + 52 * $j];
+        }
+        next unless $a;
+        $acc = _jac_add_affine($acc, $tbl->[31 * $b + $a - 1]);
+    }
+    return $acc;
+}
+
 sub _mul_g_jac {
     my ($k_hex) = @_;
-
     my $bit = _hex_bits($k_hex);
     return undef unless grep { $_ } @$bit;
-
     my $tbl = _comb_table;
     my $acc;
     for (my $i = 12; $i >= 0; $i--) {
         $acc = _jac_double($acc) if defined $acc;
-        for my $b (0 .. 3) {
-            my $a = 0;
-            my $offset = $i + 13 * $b;
-            for my $j (0 .. 4) {
-                $a |= 1 << $j if $bit->[$offset + 52 * $j];
-            }
-            next unless $a;
-            $acc = _jac_add_affine($acc, $tbl->[31 * $b + $a - 1]);
-        }
+        $acc = _comb_add($acc, $tbl, $bit, $i);
     }
     return $acc;
 }
 
 sub _mul_g { return _jac_to_affine(_mul_g_jac($_[0])) }
 
-# 任意点のスカラー倍（可変ベース。ECDH / 検証用）。返り値は Jacobian 点。
+# 任意点のスカラー倍（可変ベース。ECDH 用）。返り値は Jacobian 点。
 # 4bit 窓（1P..15P の 15 点を前計算）で倍点を 256 回 + 加算 64 回にする。
 sub _scalar_mul_jac {
     my ($k_hex, $point) = @_;
@@ -237,6 +242,57 @@ sub _scalar_mul_jac {
         $acc = _jac_add_affine($acc, $tbl->[ $n - 1 ]);
     }
     return $acc;
+}
+
+# 検証専用。公開値 u2 を幅 5 の符号付き奇数桁に分解する。
+# 秘密鍵や署名 nonce にはこの可変時間の経路を使わない。
+sub _verify_sum {
+    my ($u1, $u2, $q) = @_;
+    my $bits = _hex_bits(sc_to_hex($u1));
+    my $v = _hex_bits(sc_to_hex($u2));
+    my @digits;
+    my $carry = 0;
+    for (my $i = 0; $i < 256 || $carry; ) {
+        my $d = ($v->[$i] // 0) + $carry;
+        if (!($d & 1)) {
+            $carry = $d >> 1;
+            ++$i;
+            next;
+        }
+        $d += ($v->[$i + $_] // 0) << $_ for 1 .. 4;
+        $carry = $d >> 4;
+        $digits[$i] = $d - 32 * $carry;
+        $i += 5;
+    }
+    # Q, 3Q, ..., 15Q のみを前計算し、倍点を G と Q で共有する。
+    my @odd = ([@$q, $M_ONE]);
+    my $twice = _jac_double($odd[0]);
+    push @odd, _jac_add($odd[-1], $twice) for 1 .. 7;
+    my $points = _batch_affine(\@odd);
+    my $tbl = _comb_table;
+    my $acc;
+    for (my $i = $#digits > 12 ? $#digits : 12; $i >= 0; --$i) {
+        $acc = _jac_double($acc) if defined $acc;
+        if (my $d = $digits[$i]) {
+            my $pt = $points->[abs($d) >> 1];
+            $pt = [$pt->[0], fe_neg($pt->[1])] if $d < 0;
+            $acc = _jac_add_affine($acc, $pt);
+        }
+        $acc = _comb_add($acc, $tbl, $bits, $i) if $i <= 12;
+    }
+    return $acc;
+}
+
+# x mod n = r となる x は r または r+n (p < 2n)。X = x Z^2 を直接
+# 比較すればアフィン変換の逆元は不要。r+n >= p の場合は候補にしない。
+sub _verify_x {
+    my ($point, $r) = @_;
+    return 0 unless $point && !_is_zero_limbs($point->[2]);
+    return 0 if fe_cmp($r, $N) >= 0;
+    my $z2 = mont_sqr($point->[2]);
+    return 1 unless fe_cmp($point->[0], fe_mul_mont(to_mont($r), $z2));
+    return 0 if fe_cmp($r, $P_MINUS_N) >= 0;
+    return fe_cmp($point->[0], fe_mul_mont(to_mont(fe_add($r, $N)), $z2)) == 0 ? 1 : 0;
 }
 
 # ---------------------------------------------------------------- 公開 API
@@ -330,7 +386,8 @@ sub p256_sign {
         my $q = _mul_g(sc_to_hex($k));
         next unless $q;
 
-        my $r = sc_reduce(sc_from_hex(unpack 'H*', fe_to_bytes(from_mont($q->[0]))));
+        # 素体とスカラーはどちらも 26bit × 10 リム。バイト列を経由しない。
+        my $r = sc_reduce(from_mont($q->[0]));
         next if sc_is_zero($r);
 
         my $s = sc_mul(sc_inv($k), sc_add($e, sc_mul($d, $r)));
@@ -346,6 +403,8 @@ sub p256_verify {
     my $r = sc_from_hex($r_hex);
     my $s = sc_from_hex($s_hex);
     return 0 if sc_is_zero($r) || sc_is_zero($s);
+    # 奇数倍の表は位数 n の曲線上の点についてのみ作る。
+    return 0 unless p256_valid_public($pub_point);
 
     my $e = sc_from_hex(unpack 'H*', $msg_hash);
     my $w  = sc_inv($s);
@@ -354,13 +413,7 @@ sub p256_verify {
 
     my $q_mont = [ to_mont($pub_point->[0]), to_mont($pub_point->[1]) ];
 
-    my $p1 = _mul_g_jac(sc_to_hex($u1));
-    my $p2 = _scalar_mul_jac(sc_to_hex($u2), $q_mont);
-    my $aff = _jac_to_affine(_jac_add($p1, $p2));
-    return 0 unless $aff;
-
-    my $x = sc_reduce(sc_from_hex(unpack 'H*', fe_to_bytes(from_mont($aff->[0]))));
-    return sc_cmp($x, $r) == 0 ? 1 : 0;
+    return _verify_x(_verify_sum($u1, $u2, $q_mont), $r);
 }
 
 1;
