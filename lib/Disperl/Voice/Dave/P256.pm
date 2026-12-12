@@ -10,7 +10,7 @@ use Disperl::Voice::Dave::Util qw(random_bytes);
 
 use Disperl::Voice::Dave::Field256 qw(
     fe_from_int fe_to_bytes fe_add fe_sub fe_mul fe_sq fe_inv fe_inv_mont fe_neg
-    fe_is_zero fe_cmp mont_mul to_mont from_mont fe_mul_mont fe_p bytes_to_limbs
+    fe_is_zero fe_cmp mont_mul mont_sqr to_mont from_mont fe_mul_mont fe_p bytes_to_limbs
 );
 use Disperl::Voice::Dave::Scalar qw(
     sc_from_hex sc_to_hex sc_add sc_sub sc_mul sc_inv sc_is_zero sc_cmp sc_reduce
@@ -25,9 +25,6 @@ our @EXPORT_OK = qw(p256_keygen p256_pubkey p256_ecdh p256_sign p256_verify
 # 体演算は Disperl::Voice::Dave::Field256（Pure Perl、BigInt 不使用）。
 # 座標はモンゴメリ形式で保持し、入出力で変換する。
 
-my $GX = fe_from_int('6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296');
-my $GY = fe_from_int('4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5');
-
 # 曲線: y^2 = x^3 - 3x + b
 my $B = fe_from_int('5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b');
 
@@ -37,7 +34,6 @@ my $N_HEX = 'ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551';
 # ---------------------------------------------------------------- 定数（起動時に 1 回だけ変換）
 # fe_from_int / to_mont は 1ms 級なので、点演算のループ内では絶対に呼ばない。
 my $M_ONE   = to_mont(fe_from_int('1'));    # Jacobian の Z=1
-my $G_MONT  = [ to_mont($GX), to_mont($GY) ];    # G（アフィン、モンゴメリ）
 
 # ---------------------------------------------------------------- 点演算（モンゴメリ形式）
 
@@ -61,20 +57,18 @@ sub _jac_double {
     my ($x, $y, $z) = @$p;
     return undef if _is_zero_limbs($y);
 
-    my $y2 = fe_mul_mont($y, $y);                                   # gamma
-    my $z2 = fe_mul_mont($z, $z);                                   # delta
+    my $y2 = mont_sqr($y);                                          # gamma
+    my $z2 = mont_sqr($z);                                          # delta
     my $m  = fe_mul_mont(fe_sub($x, $z2), fe_add($x, $z2));
     $m     = fe_add(fe_add($m, $m), $m);                            # alpha = 3m
-    my $s  = fe_mul_mont($x, $y2);                                  # beta
-    $s     = fe_add($s, $s);
+    my $g2 = fe_add($y2, $y2);
+    my $s  = fe_mul_mont($x, $g2);                                  # 2beta
     my $s4 = fe_add($s, $s);                                        # 4beta
-    my $x3 = fe_sub(fe_mul_mont($m, $m), fe_add($s4, $s4));         # alpha^2 - 8beta
-    my $e8 = fe_mul_mont($y2, $y2);
-    $e8    = fe_add($e8, $e8);
-    $e8    = fe_add($e8, $e8);
-    $e8    = fe_add($e8, $e8);                                      # 8gamma^2
-    my $y3 = fe_sub(fe_mul_mont($m, fe_sub($s4, $x3)), $e8);
-    my $z3 = fe_sub(fe_sub(fe_mul_mont(fe_add($y, $z), fe_add($y, $z)), $y2), $z2);
+    my $x3 = fe_sub(mont_sqr($m), fe_add($s4, $s4));                # alpha^2 - 8beta
+    my $e4 = mont_sqr($g2);                                         # 4gamma^2
+    my $y3 = fe_sub(fe_mul_mont($m, fe_sub($s4, $x3)), fe_add($e4, $e4));
+    my $yz = fe_mul_mont($y, $z);
+    my $z3 = fe_add($yz, $yz);                                      # 2YZ
 
     return [$x3, $y3, $z3];
 }
@@ -87,8 +81,8 @@ sub _jac_add {
     my ($x1, $y1, $z1) = @$p;
     my ($x2, $y2, $z2) = @$q;
 
-    my $z1z1 = fe_mul_mont($z1, $z1);
-    my $z2z2 = fe_mul_mont($z2, $z2);
+    my $z1z1 = mont_sqr($z1);
+    my $z2z2 = mont_sqr($z2);
     my $u1   = fe_mul_mont($x1, $z2z2);
     my $u2   = fe_mul_mont($x2, $z1z1);
     my $s1   = fe_mul_mont($y1, fe_mul_mont($z2, $z2z2));
@@ -100,11 +94,11 @@ sub _jac_add {
     return _jac_double($p) if _is_zero_limbs($h) && _is_zero_limbs($r);
     return undef if _is_zero_limbs($h);
 
-    my $h2   = fe_mul_mont($h, $h);
+    my $h2   = mont_sqr($h);
     my $h3   = fe_mul_mont($h, $h2);
     my $u1h2 = fe_mul_mont($u1, $h2);
 
-    my $x3 = fe_sub(fe_sub(fe_mul_mont($r, $r), $h3), fe_add($u1h2, $u1h2));
+    my $x3 = fe_sub(fe_sub(mont_sqr($r), $h3), fe_add($u1h2, $u1h2));
     my $y3 = fe_sub(fe_mul_mont($r, fe_sub($u1h2, $x3)), fe_mul_mont($s1, $h3));
     my $z3 = fe_mul_mont(fe_mul_mont($z1, $z2), $h);
 
@@ -119,7 +113,7 @@ sub _jac_add_affine {
     my ($x1, $y1, $z1) = @$p;
     my ($x2, $y2) = @$q;
 
-    my $z1z1 = fe_mul_mont($z1, $z1);
+    my $z1z1 = mont_sqr($z1);
     my $u2   = fe_mul_mont($x2, $z1z1);
     my $s2   = fe_mul_mont($y2, fe_mul_mont($z1, $z1z1));
     my $h    = fe_sub($u2, $x1);
@@ -128,11 +122,11 @@ sub _jac_add_affine {
     return _jac_double($p) if _is_zero_limbs($h) && _is_zero_limbs($r);
     return undef if _is_zero_limbs($h);
 
-    my $h2   = fe_mul_mont($h, $h);
+    my $h2   = mont_sqr($h);
     my $h3   = fe_mul_mont($h2, $h);
     my $u1h2 = fe_mul_mont($x1, $h2);
 
-    my $x3 = fe_sub(fe_sub(fe_mul_mont($r, $r), $h3), fe_add($u1h2, $u1h2));
+    my $x3 = fe_sub(fe_sub(mont_sqr($r), $h3), fe_add($u1h2, $u1h2));
     my $y3 = fe_sub(fe_mul_mont($r, fe_sub($u1h2, $x3)), fe_mul_mont($y1, $h3));
     my $z3 = fe_mul_mont($z1, $h);
 
@@ -146,7 +140,7 @@ sub _jac_to_affine {
     return undef if _is_zero_limbs($z);
 
     my $zi  = fe_inv_mont($z);
-    my $zi2 = fe_mul_mont($zi, $zi);
+    my $zi2 = mont_sqr($zi);
     my $zi3 = fe_mul_mont($zi2, $zi);
     return [ fe_mul_mont($x, $zi2), fe_mul_mont($y, $zi3) ];
 }
@@ -165,7 +159,7 @@ sub _batch_affine {
     for (my $i = $#$pts; $i >= 0; $i--) {
         my $zi = fe_mul_mont($inv, $prefix[$i]);
         $inv   = fe_mul_mont($inv, $pts->[$i][2]);
-        my $zi2 = fe_mul_mont($zi, $zi);
+        my $zi2 = mont_sqr($zi);
         my $zi3 = fe_mul_mont($zi2, $zi);
         $out[$i] = [ fe_mul_mont($pts->[$i][0], $zi2), fe_mul_mont($pts->[$i][1], $zi3) ];
     }
@@ -174,38 +168,12 @@ sub _batch_affine {
 
 # ---------------------------------------------------------------- 固定ベース k*G（COMB）
 
-# t=5 桁の COMB。d=52（5*52 = 260 >= 256）。
-#   T[a] = Σ_{j=0..4} a_j * 2^(52j) * G   （a は 1..31、a_j はそのビット）
-# k*G は 52 回の 2 倍 + 約 50 回の混合加算で求まる。
-# 前計算は 31 点だけなので起動時コストが小さく、テーブルはプロセス内メモリのみ
-# （公開値。ファイルにも書かない、fork もしない）。
-my $COMB_T = 5;
-my $COMB_D = 52;
+# 従来の 52 列を 13 列ずつ 4 組に分け、各組の 2^(13*b) を表に含める。
+# 公開定数 G の倍点のみ。生成方法は script/gen_p256_comb.pl を参照。
 my $comb_table;
-
 sub _comb_table {
-    return $comb_table if $comb_table;
-
-    # S[j] = 2^(52j) * G（Jacobian）
-    my @s;
-    $s[0] = [ $G_MONT->[0], $G_MONT->[1], $M_ONE ];
-    for my $j (1 .. $COMB_T - 1) {
-        my $p = $s[ $j - 1 ];
-        $p = _jac_double($p) for 1 .. $COMB_D;
-        $s[$j] = $p;
-    }
-
-    # T[a] = T[a - lowbit] + S[log2(lowbit)]
-    my @t;
-    for my $a (1 .. (1 << $COMB_T) - 1) {
-        my $low = $a & -$a;
-        my $j   = 0;
-        $j++ while !(($low >> $j) & 1);
-        $t[$a] = $a == $low ? $s[$j] : _jac_add($t[ $a - $low ], $s[$j]);
-    }
-
-    $comb_table = _batch_affine([ @t[ 1 .. (1 << $COMB_T) - 1 ] ]);
-    return $comb_table;
+    require Disperl::Voice::Dave::P256Comb;
+    return $comb_table //= Disperl::Voice::Dave::P256Comb::table();
 }
 
 # 16 進スカラー → ビット配列（下位ビットが先頭、長さ 256）
@@ -217,8 +185,8 @@ sub _hex_bits {
     return [ reverse split //, $str ];
 }
 
-# 固定ベース k*G。返り値はモンゴメリ形式のアフィン点。
-sub _mul_g {
+# 固定ベース k*G。検証では 2 点を足すまでアフィン化を遅延する。
+sub _mul_g_jac {
     my ($k_hex) = @_;
 
     my $bit = _hex_bits($k_hex);
@@ -226,23 +194,26 @@ sub _mul_g {
 
     my $tbl = _comb_table;
     my $acc;
-    for (my $i = $COMB_D - 1; $i >= 0; $i--) {
+    for (my $i = 12; $i >= 0; $i--) {
         $acc = _jac_double($acc) if defined $acc;
-        my $a = 0;
-        my $b = 1;
-        for my $j (0 .. $COMB_T - 1) {
-            $a |= $b if $bit->[ $i + $COMB_D * $j ];
-            $b <<= 1;
+        for my $b (0 .. 3) {
+            my $a = 0;
+            my $offset = $i + 13 * $b;
+            for my $j (0 .. 4) {
+                $a |= 1 << $j if $bit->[$offset + 52 * $j];
+            }
+            next unless $a;
+            $acc = _jac_add_affine($acc, $tbl->[31 * $b + $a - 1]);
         }
-        next unless $a;
-        $acc = _jac_add_affine($acc, $tbl->[ $a - 1 ]);
     }
-    return _jac_to_affine($acc);
+    return $acc;
 }
 
-# 任意点のスカラー倍（可変ベース。ECDH 用）。返り値はモンゴメリ形式のアフィン点。
+sub _mul_g { return _jac_to_affine(_mul_g_jac($_[0])) }
+
+# 任意点のスカラー倍（可変ベース。ECDH / 検証用）。返り値は Jacobian 点。
 # 4bit 窓（1P..15P の 15 点を前計算）で倍点を 256 回 + 加算 64 回にする。
-sub _scalar_mul {
+sub _scalar_mul_jac {
     my ($k_hex, $point) = @_;
 
     my $bit = _hex_bits($k_hex);
@@ -250,7 +221,7 @@ sub _scalar_mul {
 
     my $base = [ $point->[0], $point->[1], $M_ONE ];
     my @pts  = ($base);
-    push @pts, _jac_add($pts[-1], $base) for 1 .. 14;
+    push @pts, _jac_add_affine($pts[-1], $point) for 1 .. 14;
     my $tbl = _batch_affine(\@pts);
 
     my $acc;
@@ -265,7 +236,7 @@ sub _scalar_mul {
         next unless $n;
         $acc = _jac_add_affine($acc, $tbl->[ $n - 1 ]);
     }
-    return _jac_to_affine($acc);
+    return $acc;
 }
 
 # ---------------------------------------------------------------- 公開 API
@@ -306,7 +277,7 @@ sub bytes_to_fe {
 sub p256_ecdh {
     my ($priv_hex, $pub_point) = @_;
     my $p_mont = [ to_mont($pub_point->[0]), to_mont($pub_point->[1]) ];
-    my $q = _scalar_mul($priv_hex, $p_mont);
+    my $q = _jac_to_affine(_scalar_mul_jac($priv_hex, $p_mont));
     die "ECDH: point at infinity\n" unless $q;
     return fe_to_bytes(from_mont($q->[0]));
 }
@@ -383,15 +354,9 @@ sub p256_verify {
 
     my $q_mont = [ to_mont($pub_point->[0]), to_mont($pub_point->[1]) ];
 
-    my $p1 = _mul_g(sc_to_hex($u1));            # 固定ベース
-    my $p2 = _scalar_mul(sc_to_hex($u2), $q_mont);
-    return 0 unless $p1 || $p2;
-
-    my $sum = _jac_add(
-        $p1 ? [ $p1->[0], $p1->[1], $M_ONE ] : undef,
-        $p2 ? [ $p2->[0], $p2->[1], $M_ONE ] : undef,
-    );
-    my $aff = _jac_to_affine($sum);
+    my $p1 = _mul_g_jac(sc_to_hex($u1));
+    my $p2 = _scalar_mul_jac(sc_to_hex($u2), $q_mont);
+    my $aff = _jac_to_affine(_jac_add($p1, $p2));
     return 0 unless $aff;
 
     my $x = sc_reduce(sc_from_hex(unpack 'H*', fe_to_bytes(from_mont($aff->[0]))));
@@ -409,8 +374,8 @@ Disperl::Voice::Dave::P256 - NIST P-256（ECDH / 点演算）
 =head1 DESCRIPTION
 
 体演算に Disperl::Voice::Dave::Field256（Pure Perl）を使う。
-座標は内部でモンゴメリ形式で保持する。k*G は 5 桁 COMB（31 点の前計算、
-プロセス内メモリのみ）で求める。署名・検証は
+座標は内部でモンゴメリ形式で保持する。k*G は 5 桁 COMB を 4 組に分け、
+公開定数 G から事前生成した 124 点を使う。署名・検証は
 Disperl::Voice::Dave::Scalar を読み込むと有効になる。
 
 =cut
