@@ -40,43 +40,23 @@ sub fe_p { return [@P] }
 
 # ---------------------------------------------------------------- バイト変換
 
+# 26*i のバイト内オフセットは 0,2,4,6 のいずれか。各リムは常に
+# 32bit 以内に収まる。最後のリムだけ 1 バイトのゼロ拡張が必要。
+my $LIMB_FORMAT = join '', map { '@' . (($_ * $BITS) >> 3) . 'V' } 0 .. $S - 1;
+
 sub bytes_to_limbs {
     my ($bytes) = @_;
     die "expected 32 bytes\n" unless defined $bytes && length($bytes) == 32;
 
-    my @b16 = unpack 'v16', scalar reverse $bytes;
-    my @l;
-    for my $i (0 .. $S - 1) {
-        my $lo = $i * $BITS;
-        my $v  = 0;
-        for my $b (0 .. $BITS - 1) {
-            my $bit    = $lo + $b;
-            my $limb16 = $bit >> 4;
-            last if $limb16 > 15;
-            my $off = $bit & 15;
-            $v |= ((($b16[$limb16] >> $off) & 1) << $b);
-        }
-        $l[$i] = $v;
-    }
-    return \@l;
+    my @words = unpack($LIMB_FORMAT, scalar(reverse $bytes) . "\0");
+    return [map { ($words[$_] >> (($_ * $BITS) & 7)) & $MASK } 0 .. $S - 1];
 }
 
 sub limbs_to_bytes {
     my ($limbs) = @_;
-    my @b16 = (0) x 16;
-    for my $i (0 .. $S - 1) {
-        my $v  = $limbs->[$i] // 0;
-        my $lo = $i * $BITS;
-        for my $b (0 .. $BITS - 1) {
-            next unless ($v >> $b) & 1;
-            my $bit    = $lo + $b;
-            my $limb16 = $bit >> 4;
-            next if $limb16 > 15;
-            my $off = $bit & 15;
-            $b16[$limb16] |= (1 << $off);
-        }
-    }
-    return scalar reverse pack 'v16', @b16;
+    # 10 リムを上位から固定幅で連結し、260bit の下位 256bit を出力する。
+    my $bits = join '', map { sprintf '%026b', ($limbs->[$_] // 0) & $MASK } reverse 0 .. $S - 1;
+    return pack('B256', substr($bits, 4));
 }
 
 sub fe_from_bytes { return bytes_to_limbs($_[0]) }
@@ -247,12 +227,13 @@ sub make_mont {
 my ($MUL, $SQR) = make_mont(\@P, $N0, \@C256, \&_sub_p, \&_carry);
 
 # mont_mul(a,b) = a*b*R^-1 mod p。結果は p 未満。
-sub mont_mul { return $MUL->(@_) }
-sub mont_sqr { return $SQR->($_[0]) }
+# 生成済み関数を直接公開し、点演算の内側でラッパーを呼ばない。
+*mont_mul = $MUL;
+*mont_sqr = $SQR;
+*fe_mul_mont = $MUL;
 
 sub to_mont   { return mont_mul($_[0], \@R2) }
 sub from_mont { return mont_mul($_[0], \@ONE) }
-sub fe_mul_mont { return $MUL->($_[0], $_[1]) }
 
 # ---------------------------------------------------------------- 基本演算
 
@@ -297,38 +278,33 @@ sub _fe_add_slow {
 }
 
 # p 未満の正規化済みリム同士なら桁あふれしないので、展開した高速経路を使う。
-my $FE_ADD = eval do {
-    my $c = 'use integer; sub { my ($pa, $pb) = @_;';
-    $c .= 'my (' . join(',', map { "\$a$_" } 0 .. 9) . ') = @$pa;';
-    $c .= 'my (' . join(',', map { "\$b$_" } 0 .. 9) . ') = @$pb;';
-    $c .= 'my $r0 = $a0 + $b0;';
-    $c .= "my \$r$_ = \$a$_ + \$b$_ + (\$r" . ($_ - 1) . " >> $BITS); \$r" . ($_ - 1) . " &= $MASK;" for 1 .. 9;
-    $c .= "if (\$r9 > $MASK) { return _fe_add_slow(\$pa, \$pb) }";
-    $c .= 'my $r = [' . join(',', map { "\$r$_" } 0 .. 9) . '];';
-    # 上位桁だけで p < 和 < 2p が確定する場合は減算 1 回で足りる。
-    # 非正規入力の和が 2p 以上なら従来どおり _sub_p に任せる。
-    $c .= 'return fe_sub($r, \@P) if $r9 > ' . $P[9] . ' && $r9 < ' . (2*$P[9]) . ';';
-    $c .= "_sub_p(\$r) if \$r9 >= $P[9]; return \$r; }";
-    $c;
-} or die "fe_add: $@";
-
-my $FE_SUB = eval do {
-    my $c = 'use integer; sub { my ($pa, $pb) = @_;';
-    $c .= 'my (' . join(',', map { "\$a$_" } 0 .. 9) . ') = @$pa;';
-    $c .= 'my (' . join(',', map { "\$b$_" } 0 .. 9) . ') = @$pb;';
-    $c .= 'my $d0 = $a0 - $b0;';
-    $c .= "my \$d$_ = \$a$_ - \$b$_ + (\$d" . ($_ - 1) . " >> $BITS); \$d" . ($_ - 1) . " &= $MASK;" for 1 .. 9;
-    $c .= "my \$neg = \$d9 >> $BITS; \$d9 &= $MASK;";
-    $c .= 'if ($neg) {';
-    $c .= "\$d0 += $P[0];";
-    $c .= "\$d$_ += $P[$_] + (\$d" . ($_ - 1) . " >> $BITS); \$d" . ($_ - 1) . " &= $MASK;" for 1 .. 9;
-    $c .= "\$d9 &= $MASK; }";
-    $c .= 'return [' . join(',', map { "\$d$_" } 0 .. 9) . ']; }';
-    $c;
-} or die "fe_sub: $@";
-
-sub fe_add { return $FE_ADD->($_[0], $_[1]) }
-sub fe_sub { return $FE_SUB->($_[0], $_[1]) }
+# 各リムを 1 度だけ読み、直前の和（差）の上位部を次へ渡す。
+# 結果配列の構築時にマスクする。補正時も同じ桁順で ±p を適用。
+sub _make_addsub {
+    my ($op) = @_;
+    my $add = $op eq '+';
+    my (@first, @adjust);
+    for my $i (0 .. 9) {
+        my $carry = $i ? " + (\$v >> $BITS)" : '';
+        my $adj = $add ? -$P[$i] : $P[$i];
+        push @first, "(\$v = \$a->[$i] $op \$b->[$i]$carry) & $MASK";
+        push @adjust, "(\$v = \$r->[$i] + $adj$carry) & $MASK";
+    }
+    my $code = 'use integer; sub { my ($a,$b) = @_; my $v; my $r = ['
+             . join(',', @first) . '];';
+    if ($add) {
+        $code .= "return _fe_add_slow(\$a,\$b) if \$v > $MASK;";
+        $code .= "return \$r if \$v < $P[9];";
+        # 境界と非正規入力は全桁比較する。通常は p を一度引くだけでよい。
+        $code .= "return _sub_p(\$r) if \$v == $P[9] || \$v >= " . (2*$P[9]) . ';';
+    } else {
+        $code .= "return \$r unless \$v >> $BITS;";
+    }
+    $code .= 'return [' . join(',', @adjust) . ']; }';
+    return eval($code) || die "field $op: $@";
+}
+*fe_add = _make_addsub('+');
+*fe_sub = _make_addsub('-');
 
 sub fe_neg {
     my ($a) = @_;
@@ -362,27 +338,30 @@ sub fe_cmp {
     return 0;
 }
 
-# p-2 を 4bit ごとの桁（上位から）に分解した定数
-my @P_MINUS_2_DIGITS = map { hex } split //,
-    'ffffffff00000001000000000000000000000000fffffffffffffffffffffffd';
+# x^(2^n) * y。指数は公開定数だけで決まり入力値には依存しない。
+sub _square_mul {
+    my ($x, $n, $y) = @_;
+    $x = $SQR->($x) for 1 .. $n;
+    return $MUL->($x, $y);
+}
 
-# モンゴメリ形式の逆元（モンゴメリ形式のまま返す）。4bit 窓。
+# Fermat の逆元 a^(p-2)。x_k = a^(2^k-1) を共有し 255 回の二乗と 13 回の乗算。
 sub fe_inv_mont {
-    my ($a_mont) = @_;
-
-    my @tbl = (undef, $a_mont);
-    $tbl[$_] = $MUL->($tbl[$_ - 1], $a_mont) for 2 .. 15;
-
-    my $r;
-    for my $d (@P_MINUS_2_DIGITS) {
-        if (defined $r) {
-            $r = $SQR->($r) for 1 .. 4;
-            $r = $MUL->($r, $tbl[$d]) if $d;
-        } elsif ($d) {
-            $r = $tbl[$d];
-        }
-    }
-    return $r;
+    my ($a) = @_;
+    my $x2  = _square_mul($a,    1, $a);
+    my $x3  = _square_mul($x2,   1, $a);
+    my $x6  = _square_mul($x3,   3, $x3);
+    my $x12 = _square_mul($x6,   6, $x6);
+    my $x15 = _square_mul($x12,  3, $x3);
+    my $x30 = _square_mul($x15, 15, $x15);
+    my $x31 = _square_mul($x30,  1, $a);
+    my $x32 = _square_mul($x31,  1, $a);
+    # p-2 = ffffffff 00000001 00000000 00000000 00000000 ffffffff ffffffff fffffffd
+    my $r = _square_mul($x32, 32, $a);
+    $r = _square_mul($r, 128, $x32);
+    $r = _square_mul($r, 32, $x32);
+    $r = _square_mul($r, 30, $x30);
+    return _square_mul($r, 2, $a);
 }
 
 # 通常形式の逆元
