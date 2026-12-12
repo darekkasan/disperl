@@ -1,11 +1,11 @@
 package Disperl::Voice::Dave::AesGcm;
 use strict;
 use warnings;
-use Config;
+use Disperl::UInt64 qw(NATIVE_U64);
 
 # 整数が 64bit 未満の Perl（32bit ビルド）では GHASH を 32bit 語 4 つで計算する。
 # DISPERL_FORCE_32BIT=1 で強制できる（テスト用）。
-my $WIDE = ($Config{ivsize} >= 8 && !$ENV{DISPERL_FORCE_32BIT}) ? 1 : 0;
+my $WIDE = NATIVE_U64;
 
 our $VERSION = '0.2.0';
 
@@ -180,7 +180,7 @@ eval 'sub _ctr_xor {
 
 # GF(2^128) のビット順は NIST SP 800-38D どおり（bit 0 = 先頭バイトの MSB）。
 # 128bit 値は (hi, lo) の 64bit 整数 2 つで持つ。1 ビット右シフト = x 倍（R = 0xe1 || 0^15）。
-my $POLY = 0xe1 << 56;
+my $POLY = $WIDE ? 0xe1 << 56 : 0;
 
 sub _shr1 {
     my ($h, $l) = @_;
@@ -319,7 +319,8 @@ sub _pad16 {
 
 sub _be64 {
     my ($n) = @_;
-    return pack 'NN', int($n / 4294967296), $n % 4294967296;
+    my $hi = int($n / 4294967296);
+    return pack 'NN', $hi, $n - $hi * 4294967296;
 }
 
 sub _ghash_pack { return $WIDE ? pack('Q>2', @_) : pack('N4', @_) }

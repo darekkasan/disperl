@@ -5,6 +5,7 @@ use warnings;
 our $VERSION = '0.2.0';
 
 use Exporter 'import';
+use Disperl::UInt64 qw(NATIVE_U64);
 
 our @EXPORT_OK = qw(
     chacha20_block chacha20_xor hchacha20 poly1305
@@ -17,7 +18,7 @@ our @EXPORT_OK = qw(
 #
 # - ChaCha20 / HChaCha20: RFC 8439 / draft-irtf-cfrg-xchacha。20 ラウンドを展開した
 #   コードを起動時に 1 回だけ組み立てる（per-block の関数呼び出しと配列操作を無くす）
-# - Poly1305: RFC 8439。26bit リム x 5 本で 130bit 算術をやる。ブロック処理も展開済み
+# - Poly1305: RFC 8439。64bit Perl は 26bit × 5、32bit Perl は 10bit × 13。
 # - すべて pure Perl。CPU はそこそこ使うが 20ms フレームなら十分間に合う
 
 # ---------------------------------------------------------------- ChaCha20 コア
@@ -26,15 +27,17 @@ our @EXPORT_OK = qw(
 # 変数は $x0..$x15 に固定されているので、ループも配列も使わない。
 sub _qr_code {
     my ($a, $b, $c, $d) = @_;
+    # 32bit IV の算術右シフトで生じる符号拡張だけを取り除く。
+    my @mask = NATIVE_U64 ? ('') x 4 : map { ' & ' . ((1 << $_) - 1) } (16, 12, 8, 7);
     return
         "\$x$a = (\$x$a + \$x$b) & 0xffffffff; \$t = \$x$d ^ \$x$a;"
-      . " \$x$d = ((\$t << 16) | (\$t >> 16)) & 0xffffffff;\n"
+      . " \$x$d = ((\$t << 16) | (\$t >> 16$mask[0])) & 0xffffffff;\n"
       . "\$x$c = (\$x$c + \$x$d) & 0xffffffff; \$t = \$x$b ^ \$x$c;"
-      . " \$x$b = ((\$t << 12) | (\$t >> 20)) & 0xffffffff;\n"
+      . " \$x$b = ((\$t << 12) | (\$t >> 20$mask[1])) & 0xffffffff;\n"
       . "\$x$a = (\$x$a + \$x$b) & 0xffffffff; \$t = \$x$d ^ \$x$a;"
-      . " \$x$d = ((\$t << 8) | (\$t >> 24)) & 0xffffffff;\n"
+      . " \$x$d = ((\$t << 8) | (\$t >> 24$mask[2])) & 0xffffffff;\n"
       . "\$x$c = (\$x$c + \$x$d) & 0xffffffff; \$t = \$x$b ^ \$x$c;"
-      . " \$x$b = ((\$t << 7) | (\$t >> 25)) & 0xffffffff;\n";
+      . " \$x$b = ((\$t << 7) | (\$t >> 25$mask[3])) & 0xffffffff;\n";
 }
 
 # 列ラウンド 4 本 + 対角ラウンド 4 本
@@ -133,6 +136,77 @@ eval 'sub hchacha20 {
 
 # ---------------------------------------------------------------- Poly1305
 
+# 32bit 用。各リムはビット位置 0,2,4,6 から始まり 16bit 読めば足りる。
+my $LIMBS10 = join '', map { '@' . (($_ * 10) >> 3) . 'v' } 0 .. 12;
+sub _limbs10 {
+    my @v = unpack($LIMBS10, $_[0]);
+    return map { ($v[$_] >> (($_ * 10) & 7)) & 1023 } 0 .. 12;
+}
+
+# 32bit 経路だけで積和を展開する。式は固定の添字のみから作り、鍵や
+# メッセージは埋め込まない。2^130 = 5 mod p なので上位項だけ 5 倍する。
+my $mul10;
+unless (NATIVE_U64) {
+    my $code = 'use integer; sub { my (' . join(',', map { "\$a$_" } 0 .. 12) . ') = @{$_[0]};'
+             . 'my (' . join(',', map { "\$r$_" } 0 .. 12) . ') = @{$_[1]};';
+    my @cols;
+    for my $k (0 .. 12) {
+        my @lo = map { "\$a$_*\$r" . ($k - $_) } 0 .. $k;
+        my @hi = map { "\$a$_*\$r" . (13 + $k - $_) } $k + 1 .. 12;
+        push @lo, '5*(' . join('+', @hi) . ')' if @hi;
+        push @cols, join('+', @lo);
+    }
+    $mul10 = eval($code . 'return (' . join(',', @cols) . '); }') or die $@;
+}
+
+sub _poly1305_32 {
+    use integer;
+    my ($key, $msg) = @_;
+    my $r = substr($key, 0, 16) & pack('V4', 0x0fffffff, (0x0ffffffc) x 3);
+    my @r = _limbs10($r . "\0");
+    my @h = (0) x 13;
+    for (my $off = 0; $off < length($msg); $off += 16) {
+        my @m = _limbs10(pack('a17', substr($msg, $off, 16) . "\1"));
+        # 列和は 13 * 2048 * 1024 * 5 < 2^28。
+        $h[$_] += $m[$_] for 0 .. 12;
+        my @d = $mul10->(\@h, \@r);
+        # 一巡目の桁上がりを 5 倍して戻し、二巡目以降の繰り上がりは最大 1。
+        my $carry = 0;
+        for (1 .. 3) {
+            for my $i (0 .. 12) {
+                my $v = $d[$i] + $carry;
+                $d[$i] = $v & 1023;
+                $carry = $v >> 10;
+            }
+            $carry *= 5;
+        }
+        @h = @d;
+    }
+    # h+5 が 130bit を超えれば h-p に置き換える。
+    my @g;
+    my $c = 5;
+    for my $v (@h) {
+        $c += $v;
+        push @g, $c & 1023;
+        $c >>= 10;
+    }
+    @h = @g if $c;
+    my ($bits, $buf, $carry) = (0, 0, 0);
+    my @out;
+    for my $pad (unpack('x16C16', $key)) {
+        if ($bits < 8) {
+            $buf |= shift(@h) << $bits;
+            $bits += 10;
+        }
+        $carry += ($buf & 255) + $pad;
+        push @out, $carry & 255;
+        $carry >>= 8;
+        $buf >>= 8;
+        $bits -= 8;
+    }
+    return pack('C16', @out);
+}
+
 # RFC 8439 §2.5。16 バイトのタグを返す。
 # h / r を 26bit リム x 5 本で持つ。ブロックごとの _acc/_mul 呼び出しは展開して
 # リムをレキシカル変数のまま回す（14 引数の call/return を無くす）。
@@ -142,6 +216,8 @@ sub poly1305 {
     my ($key, $msg) = @_;
 
     die "key must be 32 bytes (r 16 + pad 16)\n" unless defined $key && length $key == 32;
+
+    return _poly1305_32($key, $msg) unless NATIVE_U64;
 
     # r = clamp(key[0..16]): 各ワードの上位 2bit を落とす（RFC 8439 §2.5）
     my @t = unpack('V4', $key);
@@ -290,7 +366,8 @@ sub aead_xchacha20poly1305_ietf_decrypt {
 sub _mac_data {
     my ($aad, $ct) = @_;
     my $clen = length $ct;
-    my $tail = pack('Q<Q<', length($aad), $clen);
+    my $tail = NATIVE_U64 ? pack('Q<Q<', length($aad), $clen)
+                     : pack('V4', length($aad), 0, $clen, 0);
     # メディアのパケットは aad なし。空文字を連結しない分だけコピーが減る
     return $ct . _pad16($clen) . $tail if $aad eq '';
     return $aad . _pad16(length $aad) . $ct . _pad16($clen) . $tail;
