@@ -14,7 +14,7 @@ our @EXPORT_OK = qw(fe_from_bytes fe_to_bytes fe_from_int fe_add fe_sub fe_mul f
 # P-256 の素体演算（Pure Perl、core モジュールのみ、BigInt 不使用）。
 #
 # 表現: 26bit リム x 10 本の配列リファレンス（リトルエンディアン）。
-# 乗算はモンゴメリ乗算（CIOS 法）。負のリムを出さずキャリーだけで還元できる。
+# 乗算はモンゴメリ乗算。64bit 経路では途中の列和に符号付き整数を使う。
 #   p = 2^256 - 2^224 + 2^192 + 2^96 - 1
 
 # 整数が 64bit 未満の Perl（32bit ビルド）では、展開した整数コードの代わりに
@@ -186,12 +186,16 @@ sub _make_mont_float {
 }
 
 # 法ごとに展開した乗算 / 2 乗のコードを生成する（Scalar.pm も同じ生成器を使う）。
-# 26bit x 26bit = 52bit の積を 10 個足しても 2^57 未満なので、列ごとに積を足し込み、
-# キャリーは最後にまとめて処理する（integer 演算で動かす）。
+# 乗算と還元を下位列から同時に行う。各列は 26bit 同士の積が最大 20 個と
+# 前列のキャリーで、絶対値は 2^57 未満。use integer の範囲に収まる。
 sub make_mont {
     my ($mod, $n0, $c256, $sub_mod, $carry) = @_;
     return _make_mont_float(@_) unless $FAST;
     my @m = @$mod;
+    # P-256 の素体だけは p = -1 + 2^96 + 2^192 - 2^224 + 2^256
+    # の符号付き表現を使う。ゼロの係数は生成時に除外できる。
+    my $sparse_p = $mod == \@P;
+    my @coeff = $sparse_p ? (-1, 0, 0, 1 << 18, 0, 0, 0, 1 << 10, -(1 << 16), 1 << 22) : @m;
 
     my $build = sub {
         my ($sqr) = @_;
@@ -208,26 +212,27 @@ sub make_mont {
             } else {
                 $e = join '+', map { "\$a$_*\$b" . ($k - $_) } grep { $k - $_ >= 0 && $k - $_ <= 9 } 0 .. 9;
             }
-            $code .= "my \$c$k = $e;";
-        }
-        $code .= 'my $c19 = 0;';
-
-        for my $i (0 .. 9) {
-            my $mx = $n0 == 1 ? "\$c$i & $MASK" : "((\$c$i & $MASK) * $n0) & $MASK";
-            $code .= "{ my \$m = $mx;";
-            $code .= '$c' . ($i + 1) . " += (\$c$i + \$m*$m[0]) >> $BITS;";
+            # u_i は i 列目を 0 にするための法の倍数。既に確定した
+            # u_i * mod[k-i] を直接この列に足し、中間配列の更新を省く。
             for my $j (1 .. 9) {
-                next unless $m[$j];
-                $code .= '$c' . ($i + $j) . " += \$m*$m[$j];";
+                my $i = $k - $j;
+                next if $i < 0 || $i > 9 || !$coeff[$j];
+                $e .= "+\$u$i*$coeff[$j]";
             }
-            $code .= '}';
+            if ($k) {
+                my $i = $k - 1;
+                # p の最下位係数は -1。算術右シフトで (c_i-u_i)/B を得る。
+                my $prev = $i < 10 && !$sparse_p ? "(\$c$i+\$u$i*$coeff[0])" : "\$c$i";
+                $e .= "+($prev >> $BITS)";
+            }
+            $code .= "my \$c$k = $e;";
+            if ($k < 10) {
+                my $u = $n0 == 1 ? "\$c$k" : "((\$c$k & $MASK)*$n0)";
+                $code .= "my \$u$k = $u & $MASK;";
+            }
         }
-
-        for my $k (10 .. 18) {
-            $code .= '$c' . ($k + 1) . " += \$c$k >> $BITS; \$c$k &= $MASK;";
-        }
-        $code .= "my \$t = \$c19 >> $BITS; \$c19 &= $MASK;";
-        $code .= 'my $r = [' . join(',', map { "\$c$_" } 10 .. 19) . '];';
+        $code .= "my \$c19 = \$c18 >> $BITS; my \$t = \$c19 >> $BITS;";
+        $code .= 'my $r = [' . join(',', map { "\$c$_ & $MASK" } 10 .. 19) . '];';
         $code .= 'if ($t) { $r->[$_] += $t * $c256->[$_] for 0 .. 9; $carry->($r); $sub_mod->($r) }';
         $code .= "elsif (\$c19 >= $m[9]) { \$sub_mod->(\$r) }";
         $code .= 'return $r; }';
@@ -300,6 +305,9 @@ my $FE_ADD = eval do {
     $c .= "my \$r$_ = \$a$_ + \$b$_ + (\$r" . ($_ - 1) . " >> $BITS); \$r" . ($_ - 1) . " &= $MASK;" for 1 .. 9;
     $c .= "if (\$r9 > $MASK) { return _fe_add_slow(\$pa, \$pb) }";
     $c .= 'my $r = [' . join(',', map { "\$r$_" } 0 .. 9) . '];';
+    # 上位桁だけで p < 和 < 2p が確定する場合は減算 1 回で足りる。
+    # 非正規入力の和が 2p 以上なら従来どおり _sub_p に任せる。
+    $c .= 'return fe_sub($r, \@P) if $r9 > ' . $P[9] . ' && $r9 < ' . (2*$P[9]) . ';';
     $c .= "_sub_p(\$r) if \$r9 >= $P[9]; return \$r; }";
     $c;
 } or die "fe_add: $@";
