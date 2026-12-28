@@ -10,7 +10,8 @@ use Disperl::Components qw(
     text_input label modal
     components_v2_flag
     container section text_display thumbnail media_gallery file separator
-    file_upload radio_group checkbox_group checkbox
+    collapsible overflow_menu menu_action_item
+    file_upload radio_group checkbox_group checkbox color_picker
 );
 ```
 
@@ -22,6 +23,7 @@ use Disperl::Components qw(
 - [Components V2](#components-v2)
 - [Media](#media)
 - [Section and Container](#section-and-container)
+- [Collapsible and Overflow Menu](#collapsible-and-overflow-menu)
 - [Modals](#modals)
 - [Modal V2](#modal-v2)
 - [Related pages](#related-pages)
@@ -161,6 +163,7 @@ A small image used as a Section accessory.
 | `url` / `media` | (required) Image URL |
 | `description` | alt text (up to 1024 chars) |
 | `spoiler` | Mark as spoiler |
+| `size` | Display size: `large_responsive` (0) / `large` (1) / `medium_responsive` (2) / `medium` (3) / `small` (4). Defaults to `large_responsive` |
 
 ### `media_gallery(%args)` (type 12)
 
@@ -202,7 +205,7 @@ section(
 | Argument | Description |
 |---|---|
 | `components` | (required) 1–3 `text_display` |
-| `accessory` | (required) a `button` or `thumbnail` |
+| `accessory` | (required) a `button` / `thumbnail` / `overflow_menu` |
 
 ### `container(%args)` (type 17)
 
@@ -210,9 +213,90 @@ Groups elements and can add an accent-colored stripe.
 
 | Argument | Description |
 |---|---|
-| `components` | (required) `action_row` / `text_display` / `section` / `media_gallery` / `file` / `separator` |
+| `components` | (required) `action_row` / `text_display` / `section` / `media_gallery` / `file` / `separator` / `collapsible` |
 | `accent_color` | `#RRGGBB` / `0xRRGGBB` / integer (0–16777215) |
 | `spoiler` | Mark as spoiler |
+
+## Collapsible and Overflow Menu
+
+### `collapsible(%args)` (type 24)
+
+A layout that shows items collapsed and expandable. Place it at the top level or
+inside a Container. Expanding and collapsing happens on the client and sends no
+interaction.
+
+```perl
+collapsible(items => [
+    {
+        label       => 'Changes',
+        description => 'the details',
+        expanded    => 1,
+        components  => [ text_display(content => 'v0.2.2 is out') ],
+    },
+    { label => 'Older changes', components => [ text_display(content => '...') ] },
+])
+```
+
+| Argument | Description |
+|---|---|
+| `items` | (required) 1 to 10 items |
+| `id` | Optional identifier |
+
+Item fields:
+
+| Key | Description |
+|---|---|
+| `label` | (required) Item name. Up to 100 chars |
+| `description` | Extra description. Up to 100 chars |
+| `expanded` | Start expanded (defaults to false) |
+| `components` | (required) Shown when expanded: `action_row` / `section` / `text_display` / `media_gallery` / `file` / `separator` |
+
+### `overflow_menu(%args)` (type 25)
+
+A menu that looks like a button. Place it in an Action Row or as a Section
+`accessory`. Clicking an item sends an interaction (except links).
+
+```perl
+action_row(
+    button(label => 'Vote', custom_id => 'vote'),
+    overflow_menu(groups => [
+        { label => 'Actions', components => [
+            menu_action_item(label => 'Rename', custom_id => 'rename'),
+            menu_action_item(label => 'Delete', custom_id => 'del', style => 'danger'),
+            menu_action_item(label => 'GitHub', style => 'link', url => 'https://github.com/'),
+        ] },
+    ]),
+)
+```
+
+| Argument | Description |
+|---|---|
+| `groups` | (required) 1 to 8 groups; at most 8 items across all groups |
+| `id` | Optional identifier |
+
+Group fields:
+
+| Key | Description |
+|---|---|
+| `label` | Group header. Up to 80 chars |
+| `components` | (required) 1 to 8 menu action items |
+
+### `menu_action_item(%args)` (type 26)
+
+A single item of an Overflow Menu.
+
+| Argument | Description |
+|---|---|
+| `label` | (required) Display text. Up to 80 chars |
+| `custom_id` | ID returned on click (required except for links) |
+| `style` | `default` (1) / `danger` (2) / `link` (3). Numbers work too. Defaults to `default` |
+| `url` | Link target (required for `style => 'link'`) |
+| `description` | Extra description. Up to 100 chars |
+| `emoji` | `{ name, id }` |
+| `disabled` | Disabled state |
+
+- Non-link items require `custom_id` and cannot take `url`
+- Link items require `url` and cannot take `custom_id` (clicking sends no interaction)
 
 ## Modals
 
@@ -260,7 +344,7 @@ my $form = modal(
 | `description` | Extra description. Up to 100 chars |
 
 Allowed in `component`: Text Input, each select, File Upload, Radio Group,
-Checkbox Group, and Checkbox.
+Checkbox Group, Checkbox, and Color Picker.
 
 ### `modal(%args)`
 
@@ -342,6 +426,24 @@ A single yes/no checkbox.
 |---|---|
 | `custom_id` | (required) Input field ID |
 | `default` | Checked initially? |
+
+### `color_picker(%args)` (type 28)
+
+An input that lets the user pick a color. The value arrives as an RGB integer
+(0 to 16777215).
+
+```perl
+label(
+    label     => 'Theme color',
+    component => color_picker(custom_id => 'color', default => '#5865F2'),
+)
+```
+
+| Argument | Description |
+|---|---|
+| `custom_id` | (required) Input field ID |
+| `default` | Initial color. `#RRGGBB` / `0xRRGGBB` / integer |
+| `required` | Whether a color is required (defaults to true) |
 
 Option elements (shared by Radio / Checkbox Group):
 

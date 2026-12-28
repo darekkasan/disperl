@@ -2,7 +2,7 @@ package Disperl::Components;
 use strict;
 use warnings;
 
-our $VERSION = '0.2.1';
+our $VERSION = '0.2.2';
 
 use Exporter 'import';
 use JSON::PP ();
@@ -15,6 +15,8 @@ our @EXPORT_OK = qw(
     role_select
     mentionable_select
     channel_select
+    overflow_menu
+    menu_action_item
     text_input
     label
     modal
@@ -26,10 +28,12 @@ our @EXPORT_OK = qw(
     media_gallery
     file
     separator
+    collapsible
     file_upload
     radio_group
     checkbox_group
     checkbox
+    color_picker
 );
 
 # Components V2（IS_COMPONENTS_V2）を有効にするメッセージフラグ。
@@ -57,6 +61,25 @@ my %SELECT_TYPE = (
     mentionable => 7,
     channel     => 8,
 );
+
+# メニューアクションアイテムのスタイル（Overflow Menu 用。ボタンとは別系統）
+my %MENU_ITEM_STYLE = (
+    default => 1,
+    danger  => 2,
+    link    => 3,
+);
+
+# サムネイルの表示サイズ（デフォルトは large_responsive）
+my %THUMB_SIZE = (
+    large_responsive  => 0,
+    large             => 1,
+    medium_responsive => 2,
+    medium            => 3,
+    small             => 4,
+);
+
+# Collapsible の項目に入れられるコンポーネント（Container と同じ集合）
+my %LAYOUT_CHILD = map { $_ => 1 } (1, 9, 10, 12, 13, 14);
 
 # ボタンやセレクトを 1 行にまとめる（最大 5 個）。
 sub action_row {
@@ -310,6 +333,20 @@ sub thumbnail {
 
     $out{spoiler} = _bool($args{spoiler}) if exists $args{spoiler};
 
+    if (defined $args{size}) {
+        my $size = $args{size};
+        if (!ref $size && $size =~ /\D/) {
+            my $name = lc $size;
+            die "Unknown thumbnail size: $args{size} (expected large_responsive, "
+                . "large, medium_responsive, medium or small)\n"
+                unless exists $THUMB_SIZE{$name};
+            $size = $THUMB_SIZE{$name};
+        }
+        die "thumbnail size must be an integer between 0 and 4\n"
+            unless !ref $size && $size =~ /^\d+\z/ && $size <= 4;
+        $out{size} = $size + 0;
+    }
+
     return \%out;
 }
 
@@ -404,8 +441,8 @@ sub section {
     die "section accessory is required\n" unless ref $accessory eq 'HASH';
 
     my $accessory_type = $accessory->{type} // 0;
-    die "section accessory must be a button (2) or thumbnail (11)\n"
-        unless $accessory_type == 2 || $accessory_type == 11;
+    die "section accessory must be a button (2), thumbnail (11) or overflow menu (25)\n"
+        unless $accessory_type == 2 || $accessory_type == 11 || $accessory_type == 25;
 
     return {
         type       => 9,
@@ -426,7 +463,7 @@ sub container {
     die "container components must be a non-empty array reference\n"
         unless ref $components eq 'ARRAY' && @$components;
 
-    my %ALLOWED = map { $_ => 1 } (1, 9, 10, 12, 13, 14);
+    my %ALLOWED = map { $_ => 1 } (1, 9, 10, 12, 13, 14, 24);
     my @children;
     for my $component (@$components) {
         die "container component must be a hash reference\n"
@@ -445,6 +482,164 @@ sub container {
     }
 
     $out{spoiler} = _bool($args{spoiler}) if exists $args{spoiler};
+
+    return \%out;
+}
+
+# 折りたたみ（type 24）。トップレベルか Container の中に置ける。開閉は
+# クライアント側で行われ、interaction は飛ばない。
+#   collapsible(items => [
+#       { label => '変更点', description => '詳細は展開', expanded => 1,
+#         components => [ text_display(content => '...') ] },
+#   ])
+sub collapsible {
+    my (%args) = @_;
+
+    my $items = $args{items};
+    die "collapsible items must be an array reference of 1 to 10 items\n"
+        unless ref $items eq 'ARRAY' && @$items >= 1 && @$items <= 10;
+
+    my @out;
+    for my $item (@$items) {
+        die "collapsible item must be a hash reference\n"
+            unless ref $item eq 'HASH';
+        die "collapsible item label is required\n"
+            unless defined $item->{label} && length $item->{label};
+        die "collapsible item label must be 100 characters or less\n"
+            if length($item->{label}) > 100;
+
+        my $components = $item->{components};
+        die "collapsible item components must be a non-empty array reference\n"
+            unless ref $components eq 'ARRAY' && @$components;
+
+        for my $component (@$components) {
+            my $type = ref $component eq 'HASH' ? ($component->{type} // 0) : 0;
+            die "collapsible item component type $type is not allowed\n"
+                unless ref $component eq 'HASH' && $LAYOUT_CHILD{$type};
+        }
+
+        my %entry = (label => $item->{label}, components => [@$components]);
+
+        if (defined $item->{description}) {
+            die "collapsible item description must be 100 characters or less\n"
+                if length($item->{description}) > 100;
+            $entry{description} = $item->{description};
+        }
+
+        $entry{expanded} = _bool($item->{expanded}) if exists $item->{expanded};
+
+        push @out, \%entry;
+    }
+
+    my %out = (type => 24, items => \@out);
+    $out{id} = $args{id} + 0 if defined $args{id};
+
+    return \%out;
+}
+
+# オーバーフローメニュー（type 25）。Action Row か Section の accessory に置く。
+# 項目は全グループ合わせて最大 8 個。クリックで interaction が飛ぶ（リンクを除く）。
+#   overflow_menu(groups => [
+#       { label => '操作', components => [
+#           menu_action_item(label => '編集', custom_id => 'edit'),
+#           menu_action_item(label => '削除', custom_id => 'del', style => 'danger'),
+#       ] },
+#   ])
+sub overflow_menu {
+    my (%args) = @_;
+
+    my $groups = $args{groups};
+    die "overflow_menu groups must be an array reference of 1 to 8 groups\n"
+        unless ref $groups eq 'ARRAY' && @$groups >= 1 && @$groups <= 8;
+
+    my @groups;
+    my $total = 0;
+    for my $group (@$groups) {
+        die "overflow menu group must be a hash reference\n"
+            unless ref $group eq 'HASH';
+        die "overflow menu group label must be 80 characters or less\n"
+            if defined $group->{label} && length($group->{label}) > 80;
+        die "overflow menu group label must not be empty\n"
+            if defined $group->{label} && !length $group->{label};
+
+        my $components = $group->{components};
+        die "overflow menu group components must be an array reference of 1 to 8 items\n"
+            unless ref $components eq 'ARRAY' && @$components >= 1 && @$components <= 8;
+
+        my @items = map { _menu_action_item($_, 'menu action item') } @$components;
+        $total += @items;
+
+        my %group;
+        $group{label} = $group->{label} if defined $group->{label};
+        $group{components} = \@items;
+        push @groups, \%group;
+    }
+
+    die "overflow_menu accepts at most 8 menu action items across all groups\n"
+        if $total > 8;
+
+    my %out = (type => 25, groups => \@groups);
+    $out{id} = $args{id} + 0 if defined $args{id};
+
+    return \%out;
+}
+
+# オーバーフローメニューの項目（type 26）。
+#   menu_action_item(label => '削除', custom_id => 'del:1', style => 'danger')
+#   menu_action_item(label => 'GitHub', style => 'link', url => 'https://...')
+# リンク以外は custom_id が必須（クリックで interaction が飛ぶ）。
+sub menu_action_item {
+    my (%args) = @_;
+    return _menu_action_item(\%args, 'menu action item');
+}
+
+sub _menu_action_item {
+    my ($item, $label) = @_;
+
+    die "$label must be a hash reference\n" unless ref $item eq 'HASH';
+
+    my $style = $item->{style} // 1;
+    if (defined $style && !ref $style && $style =~ /\D/) {
+        my $name = lc $style;
+        die "Unknown menu action item style: $item->{style} (expected default, danger or link)\n"
+            unless exists $MENU_ITEM_STYLE{$name};
+        $style = $MENU_ITEM_STYLE{$name};
+    }
+    die "Unknown menu action item style: " . ($item->{style} // 'undef') . "\n"
+        unless defined $style && $style =~ /^\d+\z/ && $style >= 1 && $style <= 3;
+
+    die "$label label is required\n"
+        unless defined $item->{label} && length $item->{label};
+    die "$label label must be 80 characters or less\n"
+        if length($item->{label}) > 80;
+
+    my %out = (type => 26, label => $item->{label}, style => $style + 0);
+
+    if ($style == 3) {    # リンク
+        die "$label with link style requires url\n"
+            unless defined $item->{url} && length $item->{url};
+        die "$label url must be 512 characters or less\n"
+            if length($item->{url}) > 512;
+        die "$label with link style cannot have custom_id\n"
+            if defined $item->{custom_id};
+        $out{url} = $item->{url};
+    } else {              # default / danger
+        die "$label requires custom_id (or style => 'link' with url)\n"
+            unless defined $item->{custom_id} && length $item->{custom_id};
+        die "$label with url must use style => 'link'\n"
+            if defined $item->{url};
+        $out{custom_id} = $item->{custom_id};
+    }
+
+    if (defined $item->{description}) {
+        die "$label description must be 100 characters or less\n"
+            if length($item->{description}) > 100;
+        $out{description} = $item->{description};
+    }
+
+    $out{emoji}    = $item->{emoji} if ref $item->{emoji} eq 'HASH';
+    $out{disabled} = _bool($item->{disabled}) if exists $item->{disabled};
+    $out{id}       = $item->{id} + 0 if defined $item->{id};
 
     return \%out;
 }
@@ -592,6 +787,27 @@ sub checkbox {
     return \%out;
 }
 
+# カラーピッカー（type 28）。モーダルで Label の中に入れる。
+# 色は RGB 整数（0〜16777215）。応答は custom_id と value の組で届く。
+#   color_picker(custom_id => 'color', default => '#5865F2', required => 0)
+sub color_picker {
+    my (%args) = @_;
+
+    die "custom_id is required\n"
+        unless defined $args{custom_id} && length $args{custom_id};
+
+    my %out = (type => 28, custom_id => $args{custom_id});
+
+    if (defined $args{default}) {
+        $out{default} = _color($args{default}, 'default color');
+    }
+
+    $out{required} = _bool($args{required}) if exists $args{required};
+    $out{id}       = $args{id} + 0 if defined $args{id};
+
+    return \%out;
+}
+
 # ラジオ / チェックボックスの選択肢。
 sub _modal_option {
     my ($option, $label) = @_;
@@ -634,7 +850,7 @@ sub label {
     die "label must be 45 characters or less\n" if length($args{label}) > 45;
     die "label component is required\n" unless ref $args{component} eq 'HASH';
 
-    my %ALLOWED = map { $_ => 1 } (3, 4, 5, 6, 7, 8, 19, 21, 22, 23);
+    my %ALLOWED = map { $_ => 1 } (3, 4, 5, 6, 7, 8, 19, 21, 22, 23, 28);
     my $type = $args{component}{type} // 0;
     die "label component type $type is not allowed\n" unless $ALLOWED{$type};
 

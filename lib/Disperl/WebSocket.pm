@@ -2,7 +2,7 @@ package Disperl::WebSocket;
 use strict;
 use warnings;
 
-our $VERSION = '0.2.1';
+our $VERSION = '0.2.2';
 
 use IO::Socket::SSL;
 use Disperl::UInt64 qw(NATIVE_U64 u64_be read_u64_be);

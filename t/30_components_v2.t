@@ -12,6 +12,7 @@ use Disperl::Components qw(
     container section text_display thumbnail media_gallery file separator
     label text_input modal
     file_upload radio_group checkbox_group checkbox
+    collapsible overflow_menu menu_action_item color_picker
 );
 use FakeUA;
 use TestDiscord qw(client_with ok_json);
@@ -66,6 +67,15 @@ subtest 'thumbnail' => sub {
 
     eval { thumbnail(url => 'x', description => 'x' x 1025) };
     like $@, qr/1024 characters or less/, 'description limit';
+
+    is encoded(thumbnail(url => 'x', size => 'small'))->{size}, 4, 'size name';
+    is encoded(thumbnail(url => 'x', size => 2))->{size}, 2, 'size number';
+    ok !exists encoded(thumbnail(url => 'x'))->{size}, 'size omitted by default';
+
+    eval { thumbnail(url => 'x', size => 'huge') };
+    like $@, qr/Unknown thumbnail size/, 'size name check';
+    eval { thumbnail(url => 'x', size => 5) };
+    like $@, qr/between 0 and 4/, 'size range';
 };
 
 subtest 'media_gallery' => sub {
@@ -142,7 +152,7 @@ subtest 'section' => sub {
 
     eval { section(components => [ text_display(content => 'x') ],
         accessory => action_row(button(label => 'x', custom_id => 'x'))) };
-    like $@, qr/button \(2\) or thumbnail \(11\)/, 'accessory type';
+    like $@, qr/button \(2\), thumbnail \(11\) or overflow menu \(25\)/, 'accessory type';
 };
 
 subtest 'container' => sub {
@@ -341,6 +351,160 @@ subtest 'send_message with components v2' => sub {
 
     eval { $c->send_message('123', 'x', { flags => 'nope' }) };
     like $@, qr/flags must be an integer/, 'flags type';
+};
+
+subtest 'collapsible' => sub {
+    my $collapsible = encoded(collapsible(items => [
+        {
+            label       => '変更点',
+            description => '詳細',
+            expanded    => 1,
+            components  => [
+                text_display(content => 'v0.2.2'),
+                separator(),
+                media_gallery(items => [ { url => 'attachment://a.png' } ]),
+            ],
+        },
+        { label => '折りたたみ', components => [ text_display(content => 'x') ] },
+    ]));
+    is $collapsible->{type}, 24, 'type 24';
+    is scalar @{ $collapsible->{items} }, 2, 'item count';
+    is $collapsible->{items}[0]{label}, '変更点', 'label';
+    is $collapsible->{items}[0]{description}, '詳細', 'description';
+    ok $collapsible->{items}[0]{expanded}, 'expanded';
+    ok !exists $collapsible->{items}[1]{expanded}, 'expanded omitted by default';
+    is $collapsible->{items}[0]{components}[1]{type}, 14, 'child separator';
+
+    ok encoded(container(components => [ collapsible(items => [
+        { label => 'x', components => [ text_display(content => 'y') ] },
+    ]) ])), 'collapsible inside container';
+
+    my $with_row = encoded(collapsible(items => [
+        { label => 'x', components => [ action_row(
+            button(label => 'b', custom_id => 'b'),
+            overflow_menu(groups => [ { components => [
+                menu_action_item(label => 'm', custom_id => 'm'),
+            ] } ]),
+        ) ] },
+    ]));
+    is $with_row->{items}[0]{components}[0]{type}, 1, 'child action row';
+    is $with_row->{items}[0]{components}[0]{components}[1]{type}, 25,
+        'overflow menu in nested action row';
+
+    eval { collapsible() };
+    like $@, qr/1 to 10 items/, 'items required';
+    eval { collapsible(items => [ map { { label => 'x', components => [
+        text_display(content => 'y') ] } } 1 .. 11 ]) };
+    like $@, qr/1 to 10 items/, 'item limit';
+    eval { collapsible(items => [ { components => [ text_display(content => 'y') ] } ]) };
+    like $@, qr/label is required/, 'label required';
+    eval { collapsible(items => [ { label => 'x' x 101,
+        components => [ text_display(content => 'y') ] } ]) };
+    like $@, qr/100 characters or less/, 'label limit';
+    eval { collapsible(items => [ { label => 'x', description => 'd' x 101,
+        components => [ text_display(content => 'y') ] } ]) };
+    like $@, qr/description must be 100 characters or less/, 'description limit';
+    eval { collapsible(items => [ { label => 'x',
+        components => [ button(label => 'b', custom_id => 'b') ] } ]) };
+    like $@, qr/type 2 is not allowed/, 'child type check';
+    eval { collapsible(items => [ { label => 'x', components => [] } ]) };
+    like $@, qr/non-empty/, 'child required';
+};
+
+subtest 'overflow_menu' => sub {
+    my $menu = encoded(overflow_menu(groups => [
+        { label => '編集', components => [
+            menu_action_item(label => '名前を変更', custom_id => 'rename'),
+            menu_action_item(label => '削除', custom_id => 'del',
+                style => 'danger', description => '元に戻せません'),
+        ] },
+        { components => [
+            menu_action_item(label => 'GitHub', style => 'link',
+                url => 'https://github.com/'),
+        ] },
+    ]));
+    is $menu->{type}, 25, 'type 25';
+    is scalar @{ $menu->{groups} }, 2, 'group count';
+    is $menu->{groups}[0]{label}, '編集', 'group label';
+    is $menu->{groups}[0]{components}[0]{type}, 26, 'item type 26';
+    is $menu->{groups}[0]{components}[0]{style}, 1, 'default style';
+    is $menu->{groups}[0]{components}[1]{style}, 2, 'danger style';
+    is $menu->{groups}[0]{components}[1]{description}, '元に戻せません', 'item description';
+    is $menu->{groups}[1]{components}[0]{style}, 3, 'link style';
+    is $menu->{groups}[1]{components}[0]{url}, 'https://github.com/', 'link url';
+    ok !exists $menu->{groups}[1]{components}[0]{custom_id}, 'link has no custom_id';
+
+    my $plain = encoded(overflow_menu(groups => [ { components => [
+        { label => 'plain', custom_id => 'p', disabled => 1 },
+    ] } ]));
+    is $plain->{groups}[0]{components}[0]{type}, 26, 'plain hash becomes type 26';
+    ok $plain->{groups}[0]{components}[0]{disabled}, 'disabled';
+
+    my $in_section = encoded(section(
+        components => [ text_display(content => 'x') ],
+        accessory  => overflow_menu(groups => [ { components => [
+            menu_action_item(label => 'm', custom_id => 'm'),
+        ] } ]),
+    ));
+    is $in_section->{accessory}{type}, 25, 'overflow menu as section accessory';
+
+    my $item = encoded(menu_action_item(label => '単体', custom_id => 'one', id => 7));
+    is $item->{type}, 26, 'menu_action_item builder';
+    is $item->{id}, 7, 'item id';
+
+    eval { overflow_menu() };
+    like $@, qr/1 to 8 groups/, 'groups required';
+    eval { overflow_menu(groups => [
+        map { { components => [ menu_action_item(label => 'm', custom_id => "m$_") ] } }
+            1 .. 9 ]) };
+    like $@, qr/1 to 8 groups/, 'group limit';
+    eval { overflow_menu(groups => [ { components => [] } ]) };
+    like $@, qr/1 to 8 items/, 'item required in group';
+    eval { overflow_menu(groups => [
+        { components => [
+            map { menu_action_item(label => 'm', custom_id => "m$_") } 1 .. 8 ] },
+        { components => [ menu_action_item(label => 'm', custom_id => 'm9') ] },
+    ]) };
+    like $@, qr/at most 8 menu action items/, 'total item limit';
+    eval { overflow_menu(groups => [ { label => 'g' x 81, components => [
+        menu_action_item(label => 'm', custom_id => 'm') ] } ]) };
+    like $@, qr/80 characters or less/, 'group label limit';
+    eval { menu_action_item(label => 'm') };
+    like $@, qr/requires custom_id/, 'custom_id required';
+    eval { menu_action_item(label => 'm', style => 'link') };
+    like $@, qr/requires url/, 'link requires url';
+    eval { menu_action_item(label => 'm', style => 'link',
+        url => 'https://x', custom_id => 'm') };
+    like $@, qr/cannot have custom_id/, 'link forbids custom_id';
+    eval { menu_action_item(label => 'm', custom_id => 'm', style => 9) };
+    like $@, qr/Unknown menu action item style/, 'style check';
+    eval { menu_action_item(label => 'x' x 81, custom_id => 'm') };
+    like $@, qr/80 characters or less/, 'label limit';
+    eval { menu_action_item(label => 'm', custom_id => 'm', url => 'https://x') };
+    like $@, qr/must use style.*link/, 'non-link with url dies';
+};
+
+subtest 'color_picker' => sub {
+    my $picker = encoded(color_picker(custom_id => 'color', default => '#5865F2'));
+    is $picker->{type}, 28, 'type 28';
+    is $picker->{custom_id}, 'color', 'custom_id';
+    is $picker->{default}, 0x5865F2, 'default color as integer';
+
+    my $optional = encoded(color_picker(custom_id => 'c', required => 0));
+    ok !$optional->{required}, 'required false';
+    ok !exists $optional->{default}, 'default omitted';
+
+    my $int = encoded(color_picker(custom_id => 'c', default => 0));
+    is $int->{default}, 0, 'black as integer';
+
+    my $labeled = encoded(label(label => '色', component =>
+        color_picker(custom_id => 'c')));
+    is $labeled->{component}{type}, 28, 'color picker inside label';
+
+    eval { color_picker() };
+    like $@, qr/custom_id is required/, 'custom_id required';
+    eval { color_picker(custom_id => 'c', default => '#GGGGGG') };
+    like $@, qr/must be an integer between 0 and 16777215/, 'color check';
 };
 
 done_testing;

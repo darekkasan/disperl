@@ -2,6 +2,22 @@
 
 リリースごとの変更点です（追加 / 変更 / 修正 / 削除）。
 
+## 0.2.2 - 2026-12-28
+
+### 追加
+
+- 12/17 に安定版になった新しいコンポーネントに対応:
+  - `overflow_menu`（type 25）と `menu_action_item`（type 26）。Action Row か
+    Section の `accessory` に置けるメニュー。グループ 1〜8 個・全グループ合計で
+    8 項目まで。リンク以外の項目はクリックで interaction が飛ぶ
+  - `collapsible`（type 24）。折りたたみレイアウト。トップレベルか Container の中に
+    置ける。開閉はクライアント側のみで interaction は飛ばない
+  - `color_picker`（type 28）。モーダルの Label に入れる色選択。値は RGB 整数
+    （0〜16777215）で届く。`default` は `#RRGGBB` でも指定できる
+  - `thumbnail` に `size`（表示サイズ 0〜4）を追加
+- `section` の accessory に `overflow_menu` を、`container` の中に
+  `collapsible` を許可
+
 ## 0.2.1 - 2026-12-13
 
 ### 高速化

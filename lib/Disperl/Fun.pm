@@ -3,7 +3,7 @@ use strict;
 use warnings;
 use utf8;
 
-our $VERSION = '0.2.1';
+our $VERSION = '0.2.2';
 
 use Exporter 'import';
 use Encode ();

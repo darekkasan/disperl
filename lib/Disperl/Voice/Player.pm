@@ -2,7 +2,7 @@ package Disperl::Voice::Player;
 use strict;
 use warnings;
 
-our $VERSION = '0.2.1';
+our $VERSION = '0.2.2';
 
 use Time::HiRes qw(time);
 use Errno qw(EAGAIN EWOULDBLOCK);
