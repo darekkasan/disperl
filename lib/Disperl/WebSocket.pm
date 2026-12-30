@@ -2,9 +2,10 @@ package Disperl::WebSocket;
 use strict;
 use warnings;
 
-our $VERSION = '0.1.0';
+our $VERSION = '0.2.2';
 
 use IO::Socket::SSL;
+use Disperl::UInt64 qw(NATIVE_U64 u64_be read_u64_be);
 use IO::Socket::INET;
 use IO::Select;
 use MIME::Base64 qw(encode_base64);
@@ -54,6 +55,7 @@ sub connect {
         frag_op => undef,
         closed  => 0,
         host    => $host,
+        port    => $port,
         path    => $path,
         max_message_size => $args{max_message_size} // $DEFAULT_MAX_MESSAGE_SIZE,
     }, $class;
@@ -98,9 +100,7 @@ sub send_frame {
     } elsif ($len <= 0xFFFF) {
         $header = pack 'CCn', $b1, 0x80 | 126, $len;
     } else {
-        my $hi = int($len / 4294967296);
-        my $lo = $len % 4294967296;
-        $header = pack 'CCNN', $b1, 0x80 | 127, $hi, $lo;
+        $header = pack('CC', $b1, 0x80 | 127) . u64_be($len);
     }
 
     my $mask   = _random_bytes(4);
@@ -168,12 +168,16 @@ sub _handshake {
     my ($self, $timeout) = @_;
 
     my $key = encode_base64(_random_bytes(16), '');
+    my $host_hdr = $self->{host};
+    $host_hdr .= ":$self->{port}"
+        if defined $self->{port} && $self->{port} != 443 && $self->{port} != 80;
     my $req = "GET $self->{path} HTTP/1.1\r\n"
-        . "Host: $self->{host}\r\n"
+        . "Host: $host_hdr\r\n"
         . "Upgrade: websocket\r\n"
         . "Connection: Upgrade\r\n"
         . "Sec-WebSocket-Key: $key\r\n"
         . "Sec-WebSocket-Version: 13\r\n"
+        . "User-Agent: disperl/0.1.0\r\n"
         . "\r\n";
     $self->_write_all($req);
 
@@ -218,8 +222,10 @@ sub _read_frame {
         $len = unpack 'n', substr($self->{buf}, 0, 2, '');
     } elsif ($len == 127) {
         $self->_need(8, $deadline);
-        my ($hi, $lo) = unpack 'NN', substr($self->{buf}, 0, 8, '');
-        $len = $hi * 4294967296 + $lo;
+        my $raw = substr($self->{buf}, 0, 8, '');
+        die "WebSocket frame too large for this Perl\n"
+            if (ord($raw) & 0x80) || (!NATIVE_U64 && $raw gt pack('NN', 0, 0x7fffffff));
+        $len = read_u64_be($raw);
     }
 
     # 制御フレームは 125 バイトまで（RFC 6455）
@@ -321,8 +327,11 @@ sub _write_all {
 
 # 乱数源。マスクキーと Sec-WebSocket-Key に使うため、暗号学的乱数を優先する。
 #   1. /dev/urandom（UNIX 系）
-#   2. Crypt::URandom（入っていれば。Windows など）
+#   2. Crypt::PRNG（CryptX に同梱。全 OS で安全に動く）
 #   3. rand + 時刻 + PID を SHA-1 に通したフォールバック
+# 注: Crypt::URandom は使わない。Win32::API 経由の CryptGenRandom が
+#     Strawberry Perl 5.42 ではプロトタイプ不一致で、eval では拾えない
+#     プロセス全体のセグフォになる（Windows 実機で再現済み）。
 my $URANDOM;
 my $URANDOM_TRIED = 0;
 
@@ -331,13 +340,19 @@ sub _random_bytes {
 
     if (!$URANDOM_TRIED) {
         $URANDOM_TRIED = 1;
-        $URANDOM = undef;
         if (open my $fh, '<:raw', '/dev/urandom') {
             $URANDOM = $fh;
+        } elsif (eval { require Crypt::PRNG; 1 }) {
+            $URANDOM = 'prng';    # CryptX 同梱の暗学 RNG（Windows でも安全）
         }
     }
 
-    if ($URANDOM) {
+    if ($URANDOM && !ref $URANDOM) {    # Crypt::PRNG
+        my $bytes = Crypt::PRNG::random_bytes($n);
+        return $bytes if defined $bytes && length($bytes) >= $n;
+    }
+
+    if ($URANDOM) {                     # /dev/urandom
         my $buf = '';
         while (length($buf) < $n) {
             my $read = sysread($URANDOM, my $chunk, $n - length($buf));
@@ -345,11 +360,6 @@ sub _random_bytes {
             $buf .= $chunk;
         }
         return substr($buf, 0, $n) if length($buf) >= $n;
-    }
-
-    if (eval { require Crypt::URandom; 1 }) {
-        my $bytes = eval { Crypt::URandom::urandom($n) };
-        return $bytes if defined $bytes && length($bytes) >= $n;
     }
 
     my $bytes = '';

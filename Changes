@@ -2,6 +2,77 @@
 
 リリースごとの変更点です（追加 / 変更 / 修正 / 削除）。
 
+## 0.2.2 - 2026-12-28
+
+### 追加
+
+- 12/17 に安定版になった新しいコンポーネントに対応:
+  - `overflow_menu`（type 25）と `menu_action_item`（type 26）。Action Row か
+    Section の `accessory` に置けるメニュー。グループ 1〜8 個・全グループ合計で
+    8 項目まで。リンク以外の項目はクリックで interaction が飛ぶ
+  - `collapsible`（type 24）。折りたたみレイアウト。トップレベルか Container の中に
+    置ける。開閉はクライアント側のみで interaction は飛ばない
+  - `color_picker`（type 28）。モーダルの Label に入れる色選択。値は RGB 整数
+    （0〜16777215）で届く。`default` は `#RRGGBB` でも指定できる
+  - `thumbnail` に `size`（表示サイズ 0〜4）を追加
+- `section` の accessory に `overflow_menu` を、`container` の中に
+  `collapsible` を許可
+
+## 0.2.1 - 2026-12-13
+
+### 高速化
+
+- 音声の暗号処理を高速化（純 Perl のまま・公開 API とパケット形式は不変）:
+  - ChaCha20 の回転を 64bit 乗算で語を複製する方式に変更（XChaCha20-Poly1305
+    暗号化 2.03 倍）。32bit Perl / `DISPERL_FORCE_32BIT=1` ではシフトと OR を使用
+  - AES-CTR を複数ブロック一括処理に変更し、GHASH を 16 バイト表参照に刷新
+    （DAVE encrypt_frame 2.40 倍 / 転送暗号と合わせ 3.36ms → 1.64ms）
+  - P-256 の固定基点 comb テーブル（公開定数のみ）・体演算の列単位処理・
+    ECDSA 検証の wNAF（公開値のみ）で鍵生成 597→191ms / ECDH 238→123ms /
+    Welcome 処理 674→316ms。新旧実装の差分検証（12,245 件 + 5,060 件）と
+    実 OpenMLS との相互運用で整合を確認
+- 32bit Perl 向けの代替経路を追加（64bit の高速経路は維持）:
+  - `Disperl::UInt64` — Snowflake / MLS epoch / Ogg 再生位置などの 64bit 値を
+    狭い整数幅でも正確に扱う（10進文字列 ↔ 8 バイト）
+  - ChaCha20 の符号拡張防止・Poly1305 の 10bit リム経路・権限マスクと
+    チャンネル上書きの 32bit 対応。`DISPERL_FORCE_32BIT=1` で 64bit Perl 上から
+    代替経路をテスト可能
+  - 大きな ID は 10 進文字列で渡す運用を README に明記
+
+## 0.2.0 - 2026-12-02
+
+### 追加
+
+- 音声接続（`Disperl::Voice`）: voice gateway v8 のハンドシェイク
+  （identify / ready / select protocol / session description / heartbeat / resume）・
+  RTP 音声送信（`aead_xchacha20_poly1305_rtpsize`）・再生制御（play / pause /
+  resume / stop_source）・Speaking・無音フレーム
+- 音声用の補助モジュール:
+  - `Disperl::Voice::Crypto` — 依存なしの XChaCha20-Poly1305（RFC 8439 /
+    draft-irtf-cfrg-xchacha のベクタで検証）
+  - `Disperl::Voice::Ogg` — ogg ページの demuxer（ページまたぎ対応）
+  - `Disperl::Voice::Player` — 音源。ogg/opus（48kHz・20ms）は
+    `passthrough` バックエンドで ffmpeg 不要のまま再生（OpusHead と
+    フレーム長を検査、音量変更不可）。その他のフォーマットは ffmpeg
+    （libopus）でリエンコード（音量可）。URL 解決は呼び出し側の責務
+- E2EE（DAVE、`Disperl::Voice::Dave`）:
+  - MLS 1.0（RFC 9420、ciphersuite 2）: KeyPackage / Proposal / Commit /
+    Welcome / GroupInfo / ratchet_tree 拡張。純 Perl で P-256 ECDH / ECDSA
+    （Montgomery CIOS）・HPKE（RFC 9180）・HKDF・AES-128-GCM を実装
+  - voice gateway の DAVE opcode（21-31）の送受信
+  - メディアフレームの暗号化 / 復号（AES-128-GCM・タグ 8 バイト・
+    ULEB128 の nonce・世代ラチェット）
+- テスト: `t/50_ogg`, `t/51_crypto`, `t/52_dave_crypto`, `t/53_dave_session`, `t/54_voice`, `t/55_player`（ネットワーク不要、147 件）
+- ドキュメント: `docs/voice.md`
+
+### 修正
+
+- 乱数源から `Crypt::URandom` を除去: Strawberry Perl 5.42 の Windows では
+  `Win32::API` のプロトタイプ不一致（PVOID / ULONG）で CryptGenRandom 呼び出しが
+  プロセスごとセグフォするため（`eval` では拾えないハードクラッシュ）。
+  `/dev/urandom` → CryptX 同梱の `Crypt::PRNG` → SHA フォールバックの順に変更
+  （`Disperl::WebSocket` / `Disperl::Voice::Dave::Util` / `Disperl::OAuth2`）
+
 ## 0.1.0 - 2026-11-22
 
 最初のバージョンです。Bot 向けの REST / Gateway / インタラクション機能一式

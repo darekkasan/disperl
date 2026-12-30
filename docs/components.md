@@ -10,7 +10,8 @@ use Disperl::Components qw(
     text_input label modal
     components_v2_flag
     container section text_display thumbnail media_gallery file separator
-    file_upload radio_group checkbox_group checkbox
+    collapsible overflow_menu menu_action_item
+    file_upload radio_group checkbox_group checkbox color_picker
 );
 ```
 
@@ -22,6 +23,7 @@ use Disperl::Components qw(
 - [Components V2](#components-v2)
 - [メディア](#メディア)
 - [Section と Container](#section-と-container)
+- [Collapsible と Overflow Menu](#collapsible-と-overflow-menu)
 - [モーダル](#モーダル)
 - [モーダル V2](#モーダル-v2)
 - [関連ページ](#関連ページ)
@@ -161,6 +163,7 @@ Section の accessory として使う小さい画像です。
 | `url` / `media` | （必須）画像の URL |
 | `description` | alt テキスト（1024 文字まで） |
 | `spoiler` | スポイラーにするか |
+| `size` | 表示サイズ。`large_responsive`(0) / `large`(1) / `medium_responsive`(2) / `medium`(3) / `small`(4)。既定は `large_responsive` |
 
 ### `media_gallery(%args)`（type 12）
 
@@ -202,7 +205,7 @@ section(
 | 引数 | 説明 |
 |---|---|
 | `components` | （必須）`text_display` を 1〜3 個 |
-| `accessory` | （必須）`button` か `thumbnail` |
+| `accessory` | （必須）`button` / `thumbnail` / `overflow_menu` |
 
 ### `container(%args)`（type 17）
 
@@ -210,9 +213,89 @@ section(
 
 | 引数 | 説明 |
 |---|---|
-| `components` | （必須）`action_row` / `text_display` / `section` / `media_gallery` / `file` / `separator` |
+| `components` | （必須）`action_row` / `text_display` / `section` / `media_gallery` / `file` / `separator` / `collapsible` |
 | `accent_color` | `#RRGGBB` / `0xRRGGBB` / 整数（0〜16777215） |
 | `spoiler` | スポイラーにするか |
+
+## Collapsible と Overflow Menu
+
+### `collapsible(%args)`（type 24）
+
+項目を折りたたんで表示するレイアウトです。トップレベルか Container の中に置けます。
+開閉はクライアント側で行われ、interaction は飛びません。
+
+```perl
+collapsible(items => [
+    {
+        label       => '変更点',
+        description => '詳しい内容',
+        expanded    => 1,
+        components  => [ text_display(content => 'v0.2.2 をリリースしました') ],
+    },
+    { label => '過去の変更点', components => [ text_display(content => '...') ] },
+])
+```
+
+| 引数 | 説明 |
+|---|---|
+| `items` | （必須）1〜10 個の項目 |
+| `id` | 任意の識別子 |
+
+項目の要素:
+
+| キー | 説明 |
+|---|---|
+| `label` | （必須）項目名。100 文字まで |
+| `description` | 補足説明。100 文字まで |
+| `expanded` | 初期表示で展開するか（既定は false） |
+| `components` | （必須）展開時に見える中身。`action_row` / `section` / `text_display` / `media_gallery` / `file` / `separator` |
+
+### `overflow_menu(%args)`（type 25）
+
+ボタンに見えるメニューです。Action Row か Section の `accessory` に置けます。
+項目のクリックで interaction が飛びます（リンクを除く）。
+
+```perl
+action_row(
+    button(label => '投票', custom_id => 'vote'),
+    overflow_menu(groups => [
+        { label => '操作', components => [
+            menu_action_item(label => '編集',   custom_id => 'edit'),
+            menu_action_item(label => '削除',   custom_id => 'del', style => 'danger'),
+            menu_action_item(label => 'GitHub', style => 'link', url => 'https://github.com/'),
+        ] },
+    ]),
+)
+```
+
+| 引数 | 説明 |
+|---|---|
+| `groups` | （必須）1〜8 個のグループ。全グループ合計で 8 項目まで |
+| `id` | 任意の識別子 |
+
+グループの要素:
+
+| キー | 説明 |
+|---|---|
+| `label` | グループ見出し。80 文字まで |
+| `components` | （必須）1〜8 個のメニューアクションアイテム |
+
+### `menu_action_item(%args)`（type 26）
+
+Overflow Menu の 1 項目です。
+
+| 引数 | 説明 |
+|---|---|
+| `label` | （必須）表示テキスト。80 文字まで |
+| `custom_id` | クリック時に返る ID（リンク以外は必須） |
+| `style` | `default`(1) / `danger`(2) / `link`(3)。数値でも可。省略時は `default` |
+| `url` | リンク項目の遷移先（`style => 'link'` では必須） |
+| `description` | 補足説明。100 文字まで |
+| `emoji` | `{ name, id }` |
+| `disabled` | 無効化 |
+
+- リンク以外は `custom_id` が必須で、`url` は指定できません
+- リンクは `url` が必須で、`custom_id` は指定できません（クリックでも interaction は飛びません）
 
 ## モーダル
 
@@ -260,7 +343,7 @@ my $form = modal(
 | `description` | 補足説明。100 文字まで |
 
 `component` に置けるのは Text Input / 各セレクト / File Upload / Radio Group /
-Checkbox Group / Checkbox です。
+Checkbox Group / Checkbox / Color Picker です。
 
 ### `modal(%args)`
 
@@ -341,6 +424,23 @@ label(
 |---|---|
 | `custom_id` | （必須）入力欄の ID |
 | `default` | 初期状態でチェックするか |
+
+### `color_picker(%args)`（type 28）
+
+色を選ばせる入力欄です。値は RGB 整数（0〜16777215）で届きます。
+
+```perl
+label(
+    label     => 'テーマカラー',
+    component => color_picker(custom_id => 'color', default => '#5865F2'),
+)
+```
+
+| 引数 | 説明 |
+|---|---|
+| `custom_id` | （必須）入力欄の ID |
+| `default` | 初期色。`#RRGGBB` / `0xRRGGBB` / 整数 |
+| `required` | 必須にするか（既定 true） |
 
 選択肢（Radio / Checkbox Group 共通）の要素:
 

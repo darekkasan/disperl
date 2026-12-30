@@ -12,6 +12,7 @@ REST API（`Disperl::Client`）と Gateway / WebSocket（`Disperl::Gateway`）�
 |---|---|---|
 | `Disperl::Client` | REST API。メッセージ・添付・投票・スレッド・チャンネル・ロール・メンバー・イベント・Webhook・インタラクション応答 | core のみ（`HTTP::Tiny` / `JSON::PP` / `Encode`） |
 | `Disperl::Gateway` | Gateway 接続。イベント受信・プレゼンス・再接続 | `IO::Socket::SSL` |
+| `Disperl::Voice` | 音声接続。voice gateway のハンドシェイク・RTP 送受信・E2EE（DAVE）・Ogg / Player | `IO::Socket::SSL`（音声の暗号・DAVE は依存なしの純 Perl） |
 | `Disperl::Components` | ボタン / セレクトメニュー / Components V2 / モーダルのビルダー | `JSON::PP` |
 | `Disperl::Permissions` | 権限名とビットマスクの相互変換・実効権限の計算 | core のみ |
 | `Disperl::AuditLog` | 監査ログのイベント種別（名前と数値の変換） | core のみ |
@@ -29,7 +30,8 @@ REST API（`Disperl::Client`）と Gateway / WebSocket（`Disperl::Gateway`）�
 | `Disperl::Entitlement` | Entitlement / SKU の種別 | core のみ |
 | `Disperl::RoleConnection` | ロール連携メタデータの種別 | core のみ |
 | `Disperl::Integration` | ギルド連携の種別 | core のみ |
-| `Disperl::WebSocket` | RFC 6455 クライアント（Gateway が内部で使用） | `IO::Socket::SSL`（乱数は `Crypt::URandom` を任意で使用） |
+| `Disperl::UInt64` | 64bit 整数のユーティリティ（Snowflake・MLS epoch など。32bit Perl 対応） | core のみ |
+| `Disperl::WebSocket` | RFC 6455 クライアント（Gateway が内部で使用） | `IO::Socket::SSL`（乱数は `/dev/urandom` → `Crypt::PRNG` → SHA フォールバック） |
 | `Disperl::Config` | `.env` ローダー | core のみ |
 
 ## ページ一覧
@@ -46,6 +48,7 @@ REST API（`Disperl::Client`）と Gateway / WebSocket（`Disperl::Gateway`）�
 | [チャンネル管理](channels.md) | 作成・編集・並び替え・権限上書き・削除 |
 | [絵文字 / ステッカー / サウンドボード](emojis-stickers.md) | ギルドの絵文字・ステッカー・サウンドの管理 |
 | [ステージインスタンス](stage.md) | ステージの開始・取得・変更・終了 |
+| [音声（Voice）](voice.md) | 音声接続・RTP 送信・E2EE（DAVE）・Ogg / Player 音源 |
 | [アプリ情報 / コマンド権限 / widget](applications.md) | アプリ情報・権限上書き・widget・プレビュー・バニティ |
 | [ギルド設定](guild-settings.md) | ギルド設定・ウェルカム画面・オンボーディング |
 | [ギルド管理（審査・連携・所属）](guild-admin.md) | メンバー審査・連携・ボイスリージョン・一括 BAN・所属ギルド |
@@ -150,12 +153,14 @@ if ($message) {
 - Components V2: Container / Section / Text Display / Media Gallery / File / Separator / モーダル V2
 - スラッシュコマンド: 登録・一覧・削除（ギルド / グローバル）・差分同期
 - レート制限: バケット単位・major parameter・429 / 5xx リトライ（5xx は指数バックオフ）
+- 音声: voice gateway 接続・RTP 送信・E2EE（DAVE）・Ogg / Player 音源（`Disperl::Voice`）
 
 ### 未対応
 
-- 音声（Voice）接続
 - ギルドの作成 / 削除（ユーザーアカウントの操作）
 - ユーザーアプリ / 埋め込みアプリ
+- Lobby・Application Identity Profile・Component Embeds（需要を見て検討）
+- Overflow Menu（type 25 / 26。未リリースプレビューのため安定版を待つ）
 
 ## 関連
 

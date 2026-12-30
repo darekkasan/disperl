@@ -2,7 +2,7 @@ package Disperl::Guild;
 use strict;
 use warnings;
 
-our $VERSION = '0.1.0';
+our $VERSION = '0.2.2';
 
 use Exporter 'import';
 

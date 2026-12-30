@@ -2,7 +2,7 @@ package Disperl::OAuth2;
 use strict;
 use warnings;
 
-our $VERSION = '0.1.0';
+our $VERSION = '0.2.2';
 
 use Digest::SHA qw(sha256 sha1);
 use Encode ();
@@ -31,6 +31,10 @@ use MIME::Base64 ();
 my $AUTHORIZE_BASE = 'https://discord.com/oauth2/authorize';
 my $TOKEN_URL      = 'https://discord.com/api/oauth2/token';
 my $REVOKE_URL     = 'https://discord.com/api/oauth2/token/revoke';
+
+# RFC 9207: 認可リダイレクトに付く iss パラメータの期待値。
+# （2026-10-14 の changelog で Discord 側も対応を公表済み）
+my $DEFAULT_ISSUER = 'https://discord.com';
 
 my $JSON = JSON::PP->new->utf8(1);
 
@@ -72,6 +76,7 @@ sub new {
         authorize_endpoint => $args{authorize_endpoint} // $AUTHORIZE_BASE,
         token_endpoint     => $args{token_endpoint}     // $TOKEN_URL,
         revoke_endpoint    => $args{revoke_endpoint}    // $REVOKE_URL,
+        expected_issuer    => $args{expected_issuer}    // $DEFAULT_ISSUER,
 
         last_error  => undef,
         last_state  => undef,
@@ -117,6 +122,16 @@ sub verify_state {
     }
 
     return $diff == 0 ? 1 : 0;
+}
+
+# RFC 9207: 認可リダイレクトのクエリに付く iss パラメータを検証する。
+# Discord は常に https://discord.com を送る（2026-10-14 の changelog）。
+sub verify_iss {
+    my ($self, $received) = @_;
+
+    my $expected = $self->{expected_issuer} // $DEFAULT_ISSUER;
+    return 0 unless defined $received && length $received;
+    return $received eq $expected ? 1 : 0;
 }
 
 # PKCE の code_verifier / code_challenge を作る。
@@ -540,8 +555,11 @@ sub _base64url {
 
 # 乱数源。PKCE の verifier / state に使うため、暗号学的乱数を優先する。
 #   1. /dev/urandom（UNIX 系）
-#   2. Crypt::URandom（入っていれば。Windows など）
+#   2. Crypt::PRNG（CryptX に同梱。全 OS で安全に動く）
 #   3. rand + 時刻 + PID を SHA-1 に通したフォールバック
+# 注: Crypt::URandom は使わない。Win32::API 経由の CryptGenRandom が
+#     Strawberry Perl 5.42 ではプロトタイプ不一致で、eval では拾えない
+#     プロセス全体のセグフォになる（Windows 実機で再現済み）。
 my $URANDOM;
 my $URANDOM_TRIED = 0;
 
@@ -550,13 +568,19 @@ sub _random_bytes {
 
     if (!$URANDOM_TRIED) {
         $URANDOM_TRIED = 1;
-        $URANDOM = undef;
         if (open my $fh, '<:raw', '/dev/urandom') {
             $URANDOM = $fh;
+        } elsif (eval { require Crypt::PRNG; 1 }) {
+            $URANDOM = 'prng';    # CryptX 同梱の暗学 RNG（Windows でも安全）
         }
     }
 
-    if ($URANDOM) {
+    if ($URANDOM && !ref $URANDOM) {    # Crypt::PRNG
+        my $bytes = Crypt::PRNG::random_bytes($n);
+        return $bytes if defined $bytes && length($bytes) >= $n;
+    }
+
+    if ($URANDOM) {                     # /dev/urandom
         my $buf = '';
         while (length($buf) < $n) {
             my $read = sysread($URANDOM, my $chunk, $n - length($buf));
@@ -564,11 +588,6 @@ sub _random_bytes {
             $buf .= $chunk;
         }
         return substr($buf, 0, $n) if length($buf) >= $n;
-    }
-
-    if (eval { require Crypt::URandom; 1 }) {
-        my $bytes = eval { Crypt::URandom::urandom($n) };
-        return $bytes if defined $bytes && length($bytes) >= $n;
     }
 
     my $bytes = '';
